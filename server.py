@@ -22,6 +22,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,6 +50,151 @@ SESSIONS = STORE / "sessions"
 SESSIONS.mkdir(parents=True, exist_ok=True)
 
 CONFIG_FILE = STORE / "config.json"
+
+CATALOG_FILE = STORE / "catalog.json"
+CATALOG_URL = "https://models.dev/api.json"
+_catalog_lock = threading.Lock()
+
+# у этих провайдеров один ключ открывает сразу много моделей
+AGGREGATORS = {
+    "openrouter",
+    "requesty",
+    "vercel",
+    "aihubmix",
+    "kilo",
+    "poe",
+    "novita",
+    "chutes",
+    "hyperbolic",
+    "together",
+    "deepinfra",
+    "groq",
+    "cerebras",
+    "nvidia",
+    "fireworks-ai",
+    "aimlapi",
+    "edenai",
+    "helicone",
+    "llm7",
+    "pollinations",
+}
+
+
+def catalog(force=False):
+    """Провайдеры и модели из models.dev. Кэш на сутки, при сети — из кэша."""
+    now = time.time()
+    cached = None
+    if CATALOG_FILE.exists():
+        try:
+            cached = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+            if not force and now - cached.get("_saved", 0) < 86400 and cached.get("providers"):
+                return cached
+        except Exception:
+            cached = None
+    with _catalog_lock:
+        try:
+            req = urllib.request.Request(CATALOG_URL, headers={"User-Agent": "ccweb"})
+            raw = json.loads(urllib.request.urlopen(req, timeout=40).read())
+        except Exception:
+            return cached or {"_saved": 0, "providers": []}
+        providers = []
+        for pid, p in raw.items():
+            api = (p.get("api") or "").rstrip("/")
+            # без адреса API или с подстановкой (cloudflare) подключить нельзя
+            if not api or "${" in api:
+                continue
+            models = []
+            for m in (p.get("models") or {}).values():
+                cost = m.get("cost") or {}
+                models.append(
+                    {
+                        "id": m.get("id"),
+                        "name": m.get("name") or m.get("id"),
+                        "tools": bool(m.get("tool_call")),
+                        "free": not (cost.get("input") or cost.get("output")),
+                        "input": cost.get("input"),
+                        "output": cost.get("output"),
+                        "ctx": (m.get("limit") or {}).get("context"),
+                    }
+                )
+            if not models:
+                continue
+            models.sort(key=lambda m: (not m["tools"], -len(m["name"]), m["name"].lower()))
+            providers.append(
+                {
+                    "id": pid,
+                    "name": p.get("name") or pid,
+                    "base": api,
+                    "env": (p.get("env") or [""])[0],
+                    "doc": p.get("doc") or "",
+                    "aggregator": pid in AGGREGATORS,
+                    "models": models,
+                }
+            )
+        providers.sort(key=lambda p: (not p["aggregator"], -len(p["models"]), p["name"].lower()))
+        data = {"_saved": now, "providers": providers}
+        try:
+            CATALOG_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.chmod(CATALOG_FILE, 0o600)
+        except Exception:
+            pass
+        return data
+
+
+def catalog_search(query, tools_only=True, free_only=False, limit=40):
+    data = catalog()
+    q = (query or "").strip().lower()
+    scored = []
+    total_models = 0
+    for p in data["providers"]:
+        for m in p["models"]:
+            total_models += 1
+            if tools_only and not m["tools"]:
+                continue
+            if free_only and not m["free"]:
+                continue
+            score = 3
+            if q:
+                name = (m["name"] or "").lower()
+                mid = (m["id"] or "").lower()
+                pname = (p["name"] or "").lower()
+                if name.startswith(q) or mid.startswith(q):
+                    score = 0
+                elif q in name or q in mid:
+                    score = 1
+                elif q in pname or q in p["id"]:
+                    score = 2
+                else:
+                    continue
+            scored.append(
+                (
+                    score,
+                    0 if p["aggregator"] else 1,
+                    {
+                        "provider": p["name"],
+                        "provider_id": p["id"],
+                        "base": p["base"],
+                        "env": p["env"],
+                        "agg": p["aggregator"],
+                        "model": m["id"],
+                        "name": m["name"],
+                        "tools": m["tools"],
+                        "free": m["free"],
+                        "input": m["input"],
+                        "output": m["output"],
+                        "ctx": m["ctx"],
+                    },
+                )
+            )
+    scored.sort(key=lambda x: (x[0], x[1], len(x[2]["name"] or "")))
+    return {
+        "results": [x[2] for x in scored[:limit]],
+        "matches": len(scored),
+        "models": total_models,
+        "providers": len(data["providers"]),
+    }
+
+
 _saved = {}
 if CONFIG_FILE.exists():
     try:
@@ -402,6 +548,26 @@ def discover():
     except Exception:
         pass
 
+    # ключ из окружения (удобно на Railway / сервере)
+    env_opencode = os.environ.get("OPENCODE_API_KEY") or os.environ.get("CCWEB_OPENCODE_KEY") or ""
+    if env_opencode and not any(x["id"] == "opencode" for x in found):
+        found.append(
+            {
+                "id": "opencode",
+                "name": "OpenCode Zen",
+                "base": "https://opencode.ai/zen/v1",
+                "endpoint": "https://opencode.ai/zen/v1/chat/completions",
+                "key": env_opencode,
+                "models": [
+                    "deepseek-v4.1-flash-free",
+                    "mimo-v2.6-flash-free",
+                    "flint-v1.1-free",
+                    "nemotron-3.5-lightning-free",
+                ],
+                "keyless": False,
+            }
+        )
+
     return found
 
 
@@ -737,6 +903,18 @@ class Handler(BaseHTTPRequestHandler):
                     ]
                 }
             )
+        if self.path.startswith("/api/catalog"):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                res = catalog_search(
+                    (query.get("q") or [""])[0],
+                    tools_only=(query.get("tools") or ["1"])[0] != "0",
+                    free_only=(query.get("free") or ["0"])[0] == "1",
+                    limit=min(int((query.get("limit") or ["40"])[0]), 100),
+                )
+            except Exception as e:
+                return self.json({"error": str(e)[:200], "results": []}, 500)
+            return self.json(res)
         if self.path.startswith("/api/session/"):
             sid = self.path.rsplit("/", 1)[-1].split("?")[0]
             return self.json({"messages": get_session(sid).messages})
