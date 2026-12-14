@@ -13,6 +13,7 @@ ccweb — свой Claude Code для веба.
   CCWEB_WORKDIR   (папка проекта, по умолчанию текущая)
 """
 
+import html
 import json
 import os
 import re
@@ -1036,9 +1037,51 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def status_page(self):
+        s = status_payload()
+        rows = []
+        for p in s["providers"]:
+            ok = p["status"] == "ready"
+            color = "#7bd88f" if ok else "#f2b8b5"
+            label = "работает" if ok else f"лимит ({p['retry_human']})"
+            models = ", ".join(p.get("models") or []) or "—"
+            rows.append(
+                f"<tr><td><span style='color:{color};font-weight:600'>●</span> {html.escape(p['name'])}</td>"
+                f"<td>{label}</td><td style='color:#cac4d0'>{html.escape(models)}</td></tr>"
+            )
+        k = s["keys"]
+        page = f"""<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>ccweb · статус</title>
+<body style='font-family:system-ui;margin:0;background:#141218;color:#e6e0e9'>
+<div style='max-width:900px;margin:0 auto;padding:28px 18px'>
+  <h1 style='margin:0 0 6px;font-size:28px'>ccweb статус</h1>
+  <p style='margin:0 0 22px;color:#cac4d0'>Провайдер: <b style='color:#e6e0e9'>{html.escape(str(s['provider']))}</b> · Папка: {html.escape(s['workdir'])}</p>
+  <div style='display:flex;gap:12px;flex-wrap:wrap;margin:0 0 20px'>
+    <div style='background:#211f26;padding:14px 16px;border-radius:16px;min-width:140px'><div style='color:#cac4d0;font-size:13px'>API-ключи</div><div style='font-size:22px'>{k['active']} активных</div><div style='color:#cac4d0;font-size:13px'>{k['expired']} истекло · {k['total']} всего</div></div>
+    <div style='background:#211f26;padding:14px 16px;border-radius:16px;min-width:140px'><div style='color:#cac4d0;font-size:13px'>Провайдеры</div><div style='font-size:22px'>{sum(1 for p in s['providers'] if p['status']=='ready')} готовы</div><div style='color:#cac4d0;font-size:13px'>{sum(1 for p in s['providers'] if p['status']!='ready')} на лимите</div></div>
+  </div>
+  <div style='background:#211f26;border-radius:20px;overflow:hidden'>
+    <table style='width:100%;border-collapse:collapse'>
+      <thead><tr style='text-align:left;color:#cac4d0;font-size:13px'><th style='padding:14px 16px'>Провайдер</th><th style='padding:14px 16px'>Статус</th><th style='padding:14px 16px'>Модели</th></tr></thead>
+      <tbody>{''.join(rows) or "<tr><td style='padding:14px 16px' colspan='3'>Нет провайдеров</td></tr>"}</tbody>
+    </table>
+  </div>
+  <p style='margin:18px 0 0;color:#cac4d0;font-size:13px'>/health · /api/status · /v1/models</p>
+</div></body>""".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        try:
+            self.wfile.write(page)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
         if self.path.startswith("/health"):
             return self.json({"ok": True})
+        if self.path == "/status" or self.path.startswith("/status?"):
+            return self.status_page()
         if not self.authorized():
             return self.deny()
         if self.path.startswith("/api/state"):
@@ -1059,6 +1102,8 @@ class Handler(BaseHTTPRequestHandler):
                     },
                 }
             )
+        if self.path.startswith("/api/status"):
+            return self.json(status_payload())
         if self.path.startswith("/api/providers"):
             return self.json(
                 {
@@ -1277,6 +1322,112 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+def status_payload():
+    now = time.time()
+    providers = []
+    for s in all_sources():
+        until = LIMITS.get(s["id"], 0)
+        providers.append({
+            "id": s["id"],
+            "name": s["name"],
+            "keyless": bool(s.get("keyless")),
+            "models": (s.get("models") or [])[:6],
+            "status": "limited" if until > now else "ready",
+            "retry_in_seconds": int(until - now) if until > now else 0,
+            "retry_human": human_eta(until - now) if until > now else "",
+        })
+    keys = [public_key(k) for k in load_api_keys()]
+    return {
+        "ok": True,
+        "name": "ccweb",
+        "provider": (find_source(ACTIVE_ID) or custom_source() or {}).get("name") or "авто",
+        "workdir": str(WORKDIR),
+        "providers": providers,
+        "keys": {
+            "total": len(keys),
+            "active": sum(1 for k in keys if k["status"] == "active"),
+            "expired": sum(1 for k in keys if k["status"] == "expired"),
+        },
+    }
+
+
+def cli(argv):
+    """Мини-консоль: генератор ключей и статус."""
+    if len(argv) < 2:
+        return False
+    cmd = argv[1]
+
+    if cmd == "key":
+        sub = argv[2] if len(argv) > 2 else "list"
+        if sub == "create":
+            name = "ключ"
+            days = None
+            i = 3
+            while i < len(argv):
+                a = argv[i]
+                if a == "--name" and i + 1 < len(argv):
+                    name = argv[i + 1]; i += 2; continue
+                if a == "--days" and i + 1 < len(argv):
+                    v = argv[i + 1]; days = None if v in ("never", "0", "none") else int(v); i += 2; continue
+                if a in ("--never",):
+                    days = None; i += 1; continue
+                # позиционный: имя или срок
+                if a.isdigit():
+                    days = int(a)
+                elif a == "never":
+                    days = None
+                else:
+                    name = a
+                i += 1
+            item = issue_api_key(name, days)
+            print("Ключ создан (сохрани, показывается один раз):")
+            print(item["key"])
+            exp = "бессрочно" if not item.get("expires_at") else time.strftime("%Y-%m-%d %H:%M", time.localtime(item["expires_at"]/1000))
+            print(f"имя: {item['name']}  срок: {exp}  id: {item['id']}")
+            return True
+
+        if sub == "list":
+            keys = [public_key(k) for k in load_api_keys()]
+            if not keys:
+                print("Ключей нет.")
+                return True
+            for k in keys:
+                exp = "бессрочно" if not k.get("expires_at") else time.strftime("%Y-%m-%d", time.localtime(k["expires_at"]/1000))
+                print(f"{k['id']}  {k['status']:7}  {exp:10}  {k['preview']}  {k['name']}")
+            return True
+
+        if sub in ("revoke", "delete", "rm"):
+            kid = argv[3] if len(argv) > 3 else ""
+            if not kid:
+                print("Укажи id: python3 server.py key revoke <id>")
+                return True
+            keys = load_api_keys()
+            new = [k for k in keys if k.get("id") != kid]
+            if len(new) == len(keys):
+                print("Ключ не найден:", kid)
+            else:
+                save_api_keys(new)
+                print("Удалён:", kid)
+            return True
+
+        print("Команды: key create [name] [--days 7|90|never] | key list | key revoke <id>")
+        return True
+
+    if cmd == "status":
+        s = status_payload()
+        print(f"ccweb статус: {s['provider']}  папка: {s['workdir']}")
+        print("Провайдеры:")
+        for p in s["providers"]:
+            mark = "OK" if p["status"] == "ready" else "ЛИМИТ"
+            extra = f" (ещё {p['retry_human']})" if p["retry_human"] else ""
+            print(f"  [{mark}] {p['name']}{extra}")
+        k = s["keys"]
+        print(f"Ключи API: всего {k['total']}, активных {k['active']}, истёкших {k['expired']}")
+        return True
+
+    return False
+
+
 def main():
     global ACTIVE_ID
     if not ACTIVE_ID:
@@ -1291,6 +1442,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if cli(sys.argv):
+            raise SystemExit(0)
         main()
     except KeyboardInterrupt:
         pass
