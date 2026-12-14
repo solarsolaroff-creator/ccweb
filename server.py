@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""
+ccweb — свой Claude Code для веба.
+
+Один файл, только стандартная библиотека Python.
+Запуск:  python3 server.py
+Открыть: http://127.0.0.1:8777
+
+Модель: любой OpenAI-совместимый API.
+  CCWEB_API_BASE  (по умолчанию https://openrouter.ai/api/v1)
+  CCWEB_API_KEY
+  CCWEB_MODEL     (по умолчанию deepseek/deepseek-chat)
+  CCWEB_WORKDIR   (папка проекта, по умолчанию текущая)
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+
+
+def _app_home() -> Path:
+    """Домашняя папка приложения: в proot $HOME указывает на /root, а ключи лежат в домашней папке MargyCode."""
+    for candidate in (
+        os.environ.get("CCWEB_HOME"),
+        "/data/user/0/cat.narezany.margycode/files/home",
+        str(Path.home()),
+    ):
+        if candidate and Path(candidate).is_dir():
+            return Path(candidate)
+    return Path.home()
+
+
+APP_HOME = _app_home()
+STORE = Path(os.environ.get("CCWEB_STORE", APP_HOME / ".ccweb"))
+SESSIONS = STORE / "sessions"
+SESSIONS.mkdir(parents=True, exist_ok=True)
+
+CONFIG_FILE = STORE / "config.json"
+_saved = {}
+if CONFIG_FILE.exists():
+    try:
+        _saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        _saved = {}
+
+API_BASE = os.environ.get("CCWEB_API_BASE", _saved.get("base") or "https://openrouter.ai/api/v1").rstrip("/")
+API_KEY = os.environ.get("CCWEB_API_KEY", _saved.get("key") or "")
+MODEL = os.environ.get("CCWEB_MODEL", _saved.get("model") or "deepseek/deepseek-chat")
+MOCK = os.environ.get("CCWEB_MOCK", "") == "1"
+# id провайдера, выбранного в настройках (например "pollinations" или "my-routerai")
+ACTIVE_ID = os.environ.get("CCWEB_PROVIDER", _saved.get("provider") or "")
+PORT = int(os.environ.get("PORT") or os.environ.get("CCWEB_PORT", "8777"))
+# на хостинге (Railway и т.п.) надо слушать 0.0.0.0, на телефоне — только localhost
+HOST = os.environ.get("CCWEB_HOST") or ("0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
+# если задан — без него в веб не пустит (для публичного адреса)
+TOKEN = os.environ.get("CCWEB_TOKEN", "")
+MAX_STEPS = int(os.environ.get("CCWEB_MAX_STEPS", "30"))
+WORKDIR = Path(os.environ.get("CCWEB_WORKDIR", os.getcwd())).resolve()
+
+MAX_TOOL_OUTPUT = 30_000
+MAX_READ_LINES = 2000
+BASH_TIMEOUT = 120
+
+SYSTEM_PROMPT = """Ты — ccweb, агент-программист, работающий прямо в папке проекта пользователя.
+
+Ты не советчик, а исполнитель. Если задача требует изменений в коде — читай файлы,
+правь их и запускай команды. Не спрашивай разрешения на очевидные шаги.
+
+Правила:
+- Сначала осмотрись: посмотри структуру проекта и нужные файлы, потом действуй.
+- Правь файлы точечно через edit, а не переписывай целые файлы через write.
+- После изменений проверяй результат: запусти тесты, сборку или сам скрипт.
+- Не выдумывай содержимое файлов — читай их.
+- Если что-то не работает, читай ошибку целиком и исправляй причину, а не симптом.
+- Отвечай на языке пользователя. Коротко, по делу, без воды.
+- В конце работы кратко скажи, что сделано и как это проверить."""
+
+# ─────────────────────────── инструменты ───────────────────────────
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Выполнить команду в shell внутри папки проекта. Используй для сборки, тестов, git, установки пакетов.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string", "description": "Команда целиком"}},
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Прочитать файл или список файлов в папке. Возвращает текст с номерами строк.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Путь относительно папки проекта"},
+                    "offset": {"type": "integer", "description": "С какой строки начать (с 1)"},
+                    "limit": {"type": "integer", "description": "Сколько строк (по умолчанию 2000)"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "description": "Создать файл или перезаписать его целиком. Для правок существующих файлов используй edit.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "Заменить точный фрагмент в файле. old должен встречаться ровно один раз.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old": {"type": "string", "description": "Точный текст, который надо найти"},
+                    "new": {"type": "string", "description": "На что заменить"},
+                },
+                "required": ["path", "old", "new"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": "Найти строки по регулярному выражению в файлах проекта.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string", "description": "Папка или файл, по умолчанию вся папка проекта"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "description": "Найти файлы по маске, например **/*.py",
+            "parameters": {
+                "type": "object",
+                "properties": {"pattern": {"type": "string"}},
+                "required": ["pattern"],
+            },
+        },
+    },
+]
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next"}
+
+
+def safe_path(raw: str) -> Path:
+    p = (WORKDIR / raw).resolve() if not os.path.isabs(raw) else Path(raw).resolve()
+    if WORKDIR not in p.parents and p != WORKDIR:
+        raise ValueError(f"путь вне папки проекта: {raw}")
+    return p
+
+
+def truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... обрезано, всего {len(text)} символов"
+
+
+def tool_bash(args, on_event):
+    cmd = args.get("command", "")
+    on_event({"type": "log", "text": f"$ {cmd}"})
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=str(WORKDIR), capture_output=True, text=True, timeout=BASH_TIMEOUT
+        )
+        out = proc.stdout or ""
+        err = proc.stderr or ""
+        body = out
+        if err:
+            body += ("\n" if body else "") + "stderr:\n" + err
+        body = body.strip() or "(пустой вывод)"
+        if proc.returncode != 0:
+            body = f"exit {proc.returncode}\n{body}"
+        return truncate(body)
+    except subprocess.TimeoutExpired:
+        return f"команда не завершилась за {BASH_TIMEOUT} секунд"
+    except Exception as e:
+        return f"ошибка запуска: {e}"
+
+
+def tool_read(args, on_event):
+    path = safe_path(args.get("path", ""))
+    if not path.exists():
+        return f"нет такого файла: {args.get('path')}"
+    if path.is_dir():
+        entries = sorted(path.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+        lines = [f"{'[dir] ' if e.is_dir() else ''}{e.name}" for e in entries[:500]]
+        return "\n".join(lines) or "(пустая папка)"
+    offset = max(1, int(args.get("offset") or 1))
+    limit = min(MAX_READ_LINES, int(args.get("limit") or MAX_READ_LINES))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        return f"не удалось прочитать: {e}"
+    all_lines = text.splitlines()
+    chunk = all_lines[offset - 1 : offset - 1 + limit]
+    numbered = "\n".join(f"{offset + i:>6}: {line}" for i, line in enumerate(chunk))
+    tail = ""
+    if offset - 1 + limit < len(all_lines):
+        tail = f"\n... всего строк {len(all_lines)}, дальше читай с offset={offset + limit}"
+    return numbered + tail or "(пустой файл)"
+
+
+def tool_write(args, on_event):
+    path = safe_path(args.get("path", ""))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = args.get("content", "")
+    path.write_text(content, encoding="utf-8")
+    return f"записано {len(content)} символов в {path.relative_to(WORKDIR)}"
+
+
+def tool_edit(args, on_event):
+    path = safe_path(args.get("path", ""))
+    if not path.exists():
+        return f"нет такого файла: {args.get('path')}"
+    text = path.read_text(encoding="utf-8")
+    old, new = args.get("old", ""), args.get("new", "")
+    if not old:
+        return "old пустой, нечего заменять"
+    count = text.count(old)
+    if count == 0:
+        norm_text, norm_old = normalize(text), normalize(old)
+        if norm_old and norm_old in norm_text:
+            return "фрагмент найден, но отличается кавычками/пробелами. Перечитай файл и скопируй текст точно."
+        return "фрагмент не найден. Перечитай файл и возьми текст оттуда."
+    if count > 1:
+        return f"фрагмент встречается {count} раз. Добавь больше контекста, чтобы он был уникальным."
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    return f"заменено в {path.relative_to(WORKDIR)}"
+
+
+def normalize(s: str) -> str:
+    s = s.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
+    s = s.replace("\u2013", "-").replace("\u2014", "-").replace("\u00a0", " ")
+    return re.sub(r"[ \t]+", " ", s)
+
+
+def tool_grep(args, on_event):
+    pattern = args.get("pattern", "")
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        return f"плохое регулярное выражение: {e}"
+    base = safe_path(args["path"]) if args.get("path") else WORKDIR
+    hits = []
+    files = [base] if base.is_file() else walk(base)
+    for f in files:
+        try:
+            if f.stat().st_size > 2_000_000:
+                continue
+            for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                if rx.search(line):
+                    hits.append(f"{f.relative_to(WORKDIR) if WORKDIR in f.parents else f}:{i}: {line[:200]}")
+                    if len(hits) >= 200:
+                        return "\n".join(hits) + "\n... ещё много совпадений"
+        except Exception:
+            continue
+    return "\n".join(hits) or "(ничего не найдено)"
+
+
+def tool_glob(args, on_event):
+    pattern = args.get("pattern", "*")
+    found = [str(p.relative_to(WORKDIR)) for p in WORKDIR.glob(pattern) if p.is_file()]
+    if not found:
+        return "(ничего не найдено)"
+    return "\n".join(sorted(found)[:500])
+
+
+def walk(base: Path):
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            yield Path(dirpath) / name
+
+
+HANDLERS = {
+    "bash": tool_bash,
+    "read": tool_read,
+    "write": tool_write,
+    "edit": tool_edit,
+    "grep": tool_grep,
+    "glob": tool_glob,
+}
+
+
+# ─────────────────────────── ключи на телефоне ───────────────────────────
+
+OPENCODE_JSON = APP_HOME / ".config" / "opencode" / "opencode.json"
+OPENCODE_DB = APP_HOME / ".local" / "share" / "opencode" / "opencode.db"
+
+
+# бесплатные провайдеры, которым не нужен ключ
+KEYLESS = [
+    {
+        "id": "pollinations",
+        "name": "Pollinations · бесплатно",
+        "endpoint": "https://text.pollinations.ai/openai",
+        "key": "",
+        "models": ["openai-fast"],
+        "keyless": True,
+    },
+    {
+        "id": "llm7",
+        "name": "LLM7 · бесплатно",
+        "endpoint": "https://api.llm7.io/v1/chat/completions",
+        "key": "",
+        "models": ["default"],
+        "keyless": True,
+    },
+]
+
+
+def discover():
+    """Ищет готовые ключи на устройстве: конфиг opencode и его база."""
+    found = []
+
+    try:
+        cfg = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+        for pid, prov in (cfg.get("providers") or {}).items():
+            settings = prov.get("settings") or {}
+            key = settings.get("apiKey")
+            base = settings.get("baseURL")
+            if key and base:
+                found.append(
+                    {
+                        "id": pid,
+                        "name": prov.get("name") or pid,
+                        "base": base.rstrip("/"),
+                        "endpoint": base.rstrip("/") + "/chat/completions",
+                        "key": key,
+                        "models": list((prov.get("models") or {}).keys()),
+                        "keyless": False,
+                    }
+                )
+    except Exception:
+        pass
+
+    try:
+        import sqlite3
+
+        db = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True)
+        row = db.execute("select value from credential where label='OpenCode Console'").fetchone()
+        db.close()
+        if row:
+            key = json.loads(row[0]).get("key")
+            if key:
+                found.append(
+                    {
+                        "id": "opencode",
+                        "name": "OpenCode Zen",
+                        "base": "https://opencode.ai/zen/v1",
+                        "endpoint": "https://opencode.ai/zen/v1/chat/completions",
+                        "key": key,
+                        "models": [
+                            "deepseek-v4.1-flash-free",
+                            "mimo-v2.6-flash-free",
+                            "flint-v1.1-free",
+                            "nemotron-3.5-lightning-free",
+                        ],
+                        "keyless": False,
+                    }
+                )
+    except Exception:
+        pass
+
+    return found
+
+
+def all_sources():
+    return discover() + KEYLESS
+
+
+def find_source(source_id):
+    for item in all_sources():
+        if item["id"] == source_id:
+            return item
+    return None
+
+
+def provider_chain():
+    """Порядок попыток: выбранный провайдер, своя модель, потом всё остальное."""
+    chain = []
+    seen = set()
+
+    def add(item):
+        if item and item["id"] not in seen:
+            seen.add(item["id"])
+            chain.append(item)
+
+    add(find_source(ACTIVE_ID))
+    if API_KEY and API_BASE:
+        add(
+            {
+                "id": "custom",
+                "name": "своя модель",
+                "endpoint": f"{API_BASE}/chat/completions",
+                "key": API_KEY,
+                "models": [MODEL],
+                "model": MODEL,
+                "keyless": False,
+            }
+        )
+    for item in all_sources():
+        add(item)
+    return chain
+
+
+# ─────────────────────────── модель ───────────────────────────
+
+
+def short_error(body):
+    try:
+        d = json.loads(body)
+        for key in ("error", "message"):
+            v = d.get(key)
+            if isinstance(v, dict):
+                v = v.get("message") or v
+            if isinstance(v, str):
+                return v[:220]
+    except Exception:
+        pass
+    return (body or "").strip()[:220] or "пусто"
+
+
+# сколько секунд осталось до следующей попытки у каждого провайдера
+LIMITS = {}
+
+
+def human_eta(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} с"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} мин"
+    return f"{minutes // 60} ч {minutes % 60} мин"
+
+
+def wait_seconds(e, body):
+    """Сколько провайдер просит подождать. None — ждать бессмысленно."""
+    header = (e.headers or {}).get("Retry-After") if getattr(e, "headers", None) else None
+    if header:
+        try:
+            return float(header)
+        except ValueError:
+            pass
+    if e.code not in (402, 429, 503):
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:seconds|secs|сек)", body or "", re.I)
+    if m:
+        return float(m.group(1).replace(",", ".")) + 1
+    low = (body or "").lower()
+    if "free_limit" in low or "free limit" in low or "rate limit" in low:
+        return 46
+    return None
+
+
+def request_model(p, messages):
+    model = p.get("model") or p["models"][0]
+    payload = {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
+        "tools": TOOLS,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        # многие шлюзы (в том числе opencode.ai) режут запросы без браузерного UA
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/140.0 Mobile Safari/537.36",
+        "HTTP-Referer": "http://localhost",
+        "X-Title": "ccweb",
+    }
+    if p.get("key"):
+        headers["Authorization"] = f"Bearer {p['key']}"
+    req = urllib.request.Request(p["endpoint"], data=json.dumps(payload).encode(), headers=headers)
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        data = json.loads(resp.read().decode())
+    msg = data["choices"][0]["message"]
+    msg.setdefault("role", "assistant")
+    return msg
+
+
+def call_model(messages, emit=None):
+    if MOCK:
+        return mock_model(messages)
+
+    problems = []
+    now = time.time()
+    for p in provider_chain():
+        until = LIMITS.get(p["id"], 0)
+        if until > now:
+            problems.append(f"{p['name']}: лимит, ещё {human_eta(until - now)}")
+            continue
+        for _attempt in range(3):
+            try:
+                return request_model(p, messages)
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="replace")[:600]
+                wait = wait_seconds(e, body)
+                if wait and wait <= 90:
+                    if emit:
+                        emit({"type": "status", "text": f"{p['name']}: лимит, жду {human_eta(wait)}"})
+                    time.sleep(wait + 1)
+                    continue
+                if wait:
+                    LIMITS[p["id"]] = time.time() + wait
+                    problems.append(f"{p['name']}: лимит, ещё {human_eta(wait)}")
+                else:
+                    problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
+                break
+            except Exception as e:
+                problems.append(f"{p['name']}: {type(e).__name__} — {e}")
+                break
+    raise RuntimeError("не удалось получить ответ ни от одного провайдера:\n" + "\n".join(problems))
+
+
+def mock_model(messages):
+    """Оффлайн-режим: без ключа, чтобы проверить, что цикл и инструменты работают."""
+    last = messages[-1]
+    if last.get("role") == "tool":
+        return {"role": "assistant", "content": "Готово. Команда выполнена, вывод выше."}
+    text = last.get("content") or ""
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "mock-" + uuid.uuid4().hex[:6],
+                "type": "function",
+                "function": {"name": "bash", "arguments": json.dumps({"command": f"echo mock: {text[:60]}"})},
+            }
+        ],
+    }
+
+
+# ─────────────────────────── сессии ───────────────────────────
+
+
+class Session:
+    def __init__(self, sid):
+        self.id = sid
+        self.messages = []
+        self.stop = False
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def load(sid):
+        s = Session(sid)
+        f = SESSIONS / f"{sid}.json"
+        if f.exists():
+            s.messages = json.loads(f.read_text(encoding="utf-8")).get("messages", [])
+        return s
+
+    def save(self):
+        (SESSIONS / f"{self.id}.json").write_text(
+            json.dumps({"id": self.id, "messages": self.messages}, ensure_ascii=False), encoding="utf-8"
+        )
+
+
+SESSIONS_CACHE = {}
+CACHE_LOCK = threading.Lock()
+
+
+def get_session(sid):
+    with CACHE_LOCK:
+        if sid not in SESSIONS_CACHE:
+            SESSIONS_CACHE[sid] = Session.load(sid)
+        return SESSIONS_CACHE[sid]
+
+
+# ─────────────────────────── цикл агента ───────────────────────────
+
+
+def agent_loop(session, user_text, emit):
+    with session.lock:
+        session.stop = False
+        session.messages.append({"role": "user", "content": user_text})
+        try:
+            for step in range(MAX_STEPS):
+                if session.stop:
+                    emit({"type": "done", "text": "остановлено"})
+                    return
+                emit({"type": "status", "text": "думаю"})
+                try:
+                    msg = call_model(session.messages, emit)
+                except urllib.error.HTTPError as e:
+                    body = e.read().decode()[:800]
+                    hint = {
+                        401: "ключ не подошёл",
+                        402: "на счету провайдера нет средств",
+                        403: "доступ запрещён (проверь ключ или регион)",
+                        404: "такой модели нет — проверь имя модели",
+                        429: "лимит запросов исчерпан, попробуй другую модель или позже",
+                    }.get(e.code, "")
+                    emit({"type": "error", "text": f"API {e.code}{' — ' + hint if hint else ''}\n{body}"})
+                    return
+                except Exception as e:
+                    emit({"type": "error", "text": f"{type(e).__name__}: {e}"})
+                    return
+
+                session.messages.append(msg)
+                calls = msg.get("tool_calls") or []
+                if msg.get("content"):
+                    emit({"type": "text", "text": msg["content"]})
+                if not calls:
+                    session.save()
+                    emit({"type": "done"})
+                    return
+
+                for call in calls:
+                    fn = call.get("function", {})
+                    name = fn.get("name", "")
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    emit({"type": "tool", "name": name, "args": args})
+                    handler = HANDLERS.get(name)
+                    result = handler(args, emit) if handler else f"неизвестный инструмент: {name}"
+                    emit({"type": "tool_result", "name": name, "text": str(result)[:4000]})
+                    session.messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": str(result)})
+
+            emit({"type": "error", "text": f"лимит шагов ({MAX_STEPS}) — похоже, агент зациклился"})
+        finally:
+            session.save()
+
+
+# ─────────────────────────── HTTP ───────────────────────────
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    def authorized(self):
+        """Простая защита для публичного хостинга: CCWEB_TOKEN."""
+        if not TOKEN:
+            return True
+        if f"ccweb_token={TOKEN}" in (self.headers.get("Cookie") or ""):
+            return True
+        if f"t={TOKEN}" in (self.path or ""):
+            return True
+        return False
+
+    def deny(self):
+        page = (
+            "<!doctype html><meta charset='utf-8'><title>ccweb</title>"
+            "<body style='font-family:system-ui;padding:40px;background:#141218;color:#e6e0e9'>"
+            "<h1>ccweb</h1><p>Нужен ключ доступа: открой адрес с <code>?t=КЛЮЧ</code>.</p></body>"
+        ).encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        try:
+            self.wfile.write(page)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            return self.json({"ok": True})
+        if not self.authorized():
+            return self.deny()
+        if self.path.startswith("/api/state"):
+            active = find_source(ACTIVE_ID)
+            now = time.time()
+            return self.json(
+                {
+                    "model": (active or {}).get("models", [MODEL])[0] if active else MODEL,
+                    "base": (active or {}).get("base") or API_BASE,
+                    "provider": (active or {}).get("name") or "авто",
+                    "keyless": bool((active or {}).get("keyless")),
+                    "workdir": str(WORKDIR),
+                    "mock": MOCK,
+                    "limits": {
+                        (find_source(pid) or {}).get("name", pid): human_eta(until - now)
+                        for pid, until in LIMITS.items()
+                        if until > now
+                    },
+                }
+            )
+        if self.path.startswith("/api/providers"):
+            return self.json(
+                {
+                    "sources": [
+                        {
+                            "id": s["id"],
+                            "name": s["name"],
+                            "base": s.get("base") or s["endpoint"],
+                            "models": s["models"][:4],
+                            "tail": (s.get("key") or "")[-4:],
+                            "keyless": bool(s.get("keyless")),
+                            "active": s["id"] == ACTIVE_ID,
+                        }
+                        for s in all_sources()
+                    ]
+                }
+            )
+        if self.path.startswith("/api/session/"):
+            sid = self.path.rsplit("/", 1)[-1].split("?")[0]
+            return self.json({"messages": get_session(sid).messages})
+        return self.static()
+
+    def do_POST(self):
+        if not self.authorized():
+            return self.deny()
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+
+        if self.path == "/api/config":
+            global API_BASE, API_KEY, MODEL, MOCK, ACTIVE_ID
+            picked = find_source(body["use"]) if body.get("use") else None
+            if picked:
+                ACTIVE_ID = picked["id"]
+                if picked.get("base"):
+                    API_BASE = picked["base"]
+                if picked.get("key"):
+                    API_KEY = picked["key"]
+                if picked.get("models"):
+                    MODEL = picked["models"][0]
+            if body.get("base"):
+                API_BASE = body["base"].rstrip("/")
+                ACTIVE_ID = ""
+            if body.get("model"):
+                MODEL = body["model"]
+            if body.get("key"):
+                API_KEY = body["key"]
+                ACTIVE_ID = ""
+            MOCK = False
+            CONFIG_FILE.write_text(
+                json.dumps(
+                    {"base": API_BASE, "key": API_KEY, "model": MODEL, "provider": ACTIVE_ID},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(CONFIG_FILE, 0o600)
+            return self.json({"ok": True, "mock": MOCK, "provider": ACTIVE_ID})
+
+        if self.path == "/api/abort":
+            get_session(body.get("session", "")).stop = True
+            return self.json({"ok": True})
+
+        if self.path == "/api/reset":
+            sid = body.get("session", "")
+            s = get_session(sid)
+            s.messages = []
+            s.save()
+            return self.json({"ok": True})
+
+        if self.path == "/api/run":
+            sid = body.get("session") or uuid.uuid4().hex[:10]
+            text = body.get("text", "")
+            session = get_session(sid)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+            def emit(event):
+                try:
+                    self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                except Exception:
+                    pass
+
+            emit({"type": "session", "id": sid})
+            try:
+                agent_loop(session, text, emit)
+            except Exception:
+                emit({"type": "error", "text": traceback.format_exc()[-800:]})
+            return
+
+        self.json({"error": "not found"}, 404)
+
+    def json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def static(self):
+        rel = self.path.split("?")[0].lstrip("/") or "index.html"
+        path = (WEB / rel).resolve()
+        if not str(path).startswith(str(WEB)) or not path.is_file():
+            path = WEB / "index.html"
+        ctype = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".ico": "image/x-icon",
+        }.get(path.suffix, "application/octet-stream")
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def main():
+    global ACTIVE_ID
+    if not ACTIVE_ID:
+        # по умолчанию — быстрая модель OpenCode, а если её лимит исчерпан,
+        # цепочка сама переключится на бесплатный вариант без ключа
+        ACTIVE_ID = "opencode" if find_source("opencode") else "pollinations"
+    active = find_source(ACTIVE_ID)
+    print(f"ccweb  провайдер={(active or {}).get('name') or 'авто (перебор)'}  папка={WORKDIR}")
+    print(f"открой http://{HOST}:{PORT}")
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

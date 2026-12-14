@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#6750A4">
+<title>ccweb</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="appbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M9.4 16.6 4.8 12l4.6-4.6L8 6l-6 6 6 6zm5.2 0 4.6-4.6-4.6-4.6L16 6l6 6-6 6z"/></svg>
+    </div>
+    <div>
+      <h1>ccweb</h1>
+      <p id="subtitle">свой агент для кода</p>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="btn-new" class="icon-btn" title="Новый чат" aria-label="Новый чат">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z"/></svg>
+    </button>
+    <button id="btn-settings" class="icon-btn" title="Настройки" aria-label="Настройки">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M19.14 12.94a7.5 7.5 0 0 0 .06-.94 7.5 7.5 0 0 0-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.62l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.58.24-1.12.55-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.77 9.86a.5.5 0 0 0 .12.62l2.03 1.58c-.04.31-.06.62-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.62l1.92 3.32c.12.22.37.3.6.22l2.39-.96c.5.39 1.04.7 1.62.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54c.58-.24 1.12-.55 1.62-.94l2.39.96c.23.08.48 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.62zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="chat" class="chat">
+  <section class="empty" id="empty">
+    <div class="empty-mark">✦</div>
+    <h2>Что строим?</h2>
+    <p>Пиши задачу обычными словами. Я прочитаю файлы, поменяю код и проверю результат.</p>
+    <div class="chips" id="suggestions">
+      <button class="chip" data-text="Объясни, что делает этот проект">Объясни проект</button>
+      <button class="chip" data-text="Найди и исправь ошибки в коде">Найди ошибки</button>
+      <button class="chip" data-text="Напиши тесты для основных функций">Написать тесты</button>
+      <button class="chip" data-text="Сделай README для этого проекта">Сделать README</button>
+    </div>
+  </section>
+</main>
+
+<div class="pet" id="pet" title="Питомец">
+  <span class="pet-label" id="pet-label"></span>
+  <img id="pet-img" alt="" src="pet/idle/enter.gif" draggable="false">
+</div>
+
+<div class="composer" id="composer">
+  <div class="composer-inner">
+    <textarea id="input" rows="1" placeholder="Опиши задачу…" autocomplete="off"></textarea>
+    <button id="btn-send" class="send" title="Отправить" aria-label="Отправить">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg>
+    </button>
+    <button id="btn-stop" class="send stop hidden" title="Остановить" aria-label="Остановить">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M7 7h10v10H7z"/></svg>
+    </button>
+  </div>
+</div>
+
+<div class="scrim hidden" id="scrim"></div>
+
+<aside class="sheet hidden" id="sheet">
+  <div class="sheet-handle"></div>
+  <h2>Настройки</h2>
+
+  <label class="field">
+    <span>API</span>
+    <input id="f-base" placeholder="https://openrouter.ai/api/v1">
+  </label>
+
+  <label class="field">
+    <span>Ключ</span>
+    <input id="f-key" type="password" placeholder="sk-…">
+  </label>
+
+  <label class="field">
+    <span>Модель</span>
+    <input id="f-model" placeholder="deepseek/deepseek-chat">
+  </label>
+
+  <p class="hint" id="f-hint"></p>
+
+  <p class="hint" id="found-hint" style="display:none">Найдено на телефоне:</p>
+  <div class="presets" id="found"></div>
+
+  <div class="presets" id="presets">
+    <button class="chip" data-base="https://openrouter.ai/api/v1" data-model="deepseek/deepseek-chat">OpenRouter</button>
+    <button class="chip" data-base="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+    <button class="chip" data-base="https://api.groq.com/openai/v1" data-model="llama-3.3-70b-versatile">Groq</button>
+    <button class="chip" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.0-flash">Gemini</button>
+    <button class="chip" data-base="http://127.0.0.1:11434/v1" data-model="qwen2.5-coder">Ollama</button>
+  </div>
+
+  <div class="sheet-actions">
+    <button class="btn-text" id="btn-cancel">Отмена</button>
+    <button class="btn-filled" id="btn-save">Сохранить</button>
+  </div>
+</aside>
+
+<script src="pet/manifest.js"></script>
+<script src="pet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

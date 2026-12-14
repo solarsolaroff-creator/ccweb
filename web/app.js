@@ -1,0 +1,389 @@
+// ccweb — клиент. Никаких зависимостей.
+
+const $ = (id) => document.getElementById(id);
+const chat = $("chat");
+const empty = $("empty");
+const input = $("input");
+const btnSend = $("btn-send");
+const btnStop = $("btn-stop");
+const pet = $("pet");
+const petLabel = $("pet-label");
+
+let sessionId = localStorage.getItem("ccweb.session") || "";
+let running = false;
+let agentEl = null; // текущий блок ответа агента
+
+// ─────────── питомец ───────────
+
+function setPet(state, label = "", tool = "") {
+  petLabel.textContent = label;
+  petLabel.classList.toggle("show", !!label);
+  if (state === "think") Pet.play("thinking");
+  else if (state === "work") Pet.play(Pet.forTool(tool));
+  else if (state === "happy") Pet.flash(Pet.pick(["done", "celebrate", "hello"]));
+  else if (state === "sad") Pet.flash("tool-failure");
+  else Pet.idle();
+}
+
+pet.onclick = () => Pet.flash("celebrate");
+
+
+// ─────────── mini markdown ───────────
+
+const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function md(src) {
+  const blocks = [];
+  let text = src.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+    blocks.push(`<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre>`);
+    return `\u0000${blocks.length - 1}\u0000`;
+  });
+
+  text = esc(text);
+  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  text = text.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+  text = text.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+  text = text.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+  text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g, '<a href="$2" target="_blank">$1</a>');
+
+  // списки
+  text = text.replace(/(?:^|\n)((?:[-*] .+\n?)+)/g, (m, block) => {
+    const items = block.trim().split("\n").map((l) => `<li>${l.replace(/^[-*] /, "")}</li>`).join("");
+    return `\n<ul>${items}</ul>`;
+  });
+
+  // абзацы
+  text = text
+    .split(/\n{2,}/)
+    .map((p) => (/^\s*<(ul|ol|h\d|pre)/.test(p) ? p : `<p>${p.replace(/\n/g, "<br>")}</p>`))
+    .join("");
+
+  return text.replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[+i]);
+}
+
+// ─────────── отрисовка ───────────
+
+function scroll() {
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function addUser(text) {
+  empty?.classList.add("hidden");
+  const el = document.createElement("div");
+  el.className = "msg user";
+  el.innerHTML = `<div class="body"></div>`;
+  el.querySelector(".body").textContent = text;
+  chat.appendChild(el);
+  scroll();
+}
+
+function ensureAgent() {
+  if (agentEl) return agentEl;
+  agentEl = document.createElement("div");
+  agentEl.className = "msg agent";
+  agentEl.innerHTML = `<div class="body"></div>`;
+  chat.appendChild(agentEl);
+  return agentEl;
+}
+
+function addText(text) {
+  const el = ensureAgent();
+  const body = el.querySelector(".body");
+  const div = document.createElement("div");
+  div.innerHTML = md(text);
+  body.appendChild(div);
+  scroll();
+}
+
+function addStatus(text) {
+  removeStatus();
+  const el = document.createElement("div");
+  el.className = "status";
+  el.id = "status";
+  el.innerHTML = `<span class="pulse"></span><span></span>`;
+  el.querySelector("span:last-child").textContent = text;
+  chat.appendChild(el);
+  scroll();
+}
+
+function removeStatus() {
+  $("status")?.remove();
+}
+
+function addTool(name, args) {
+  const el = document.createElement("div");
+  el.className = "tool";
+  const arg = summarize(args);
+  el.innerHTML = `
+    <div class="tool-head">
+      <span class="dot"></span>
+      <span class="tool-name">${esc(name)}</span>
+      <span class="tool-arg">${esc(arg)}</span>
+    </div>
+    <pre class="tool-body"></pre>`;
+  el.querySelector(".tool-head").onclick = () => el.classList.toggle("open");
+  chat.appendChild(el);
+  scroll();
+  return el;
+}
+
+function summarize(args) {
+  if (!args) return "";
+  const v = args.command || args.path || args.pattern || args.command;
+  return v ? String(v).slice(0, 160) : "";
+}
+
+function addError(text) {
+  const el = document.createElement("div");
+  el.className = "err";
+  el.textContent = text;
+  chat.appendChild(el);
+  scroll();
+}
+
+// ─────────── сеть ───────────
+
+function setRunning(on) {
+  running = on;
+  btnSend.classList.toggle("hidden", on);
+  btnStop.classList.toggle("hidden", !on);
+  btnSend.disabled = on;
+}
+
+async function send() {
+  const text = input.value.trim();
+  if (!text || running) return;
+  input.value = "";
+  input.style.height = "auto";
+  addUser(text);
+  setRunning(true);
+  agentEl = null;
+  setPet("think", "думаю");
+
+  let currentTool = null;
+
+  try {
+    const res = await fetch("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: sessionId, text }),
+    });
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) !== -1) {
+        const chunk = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 2);
+        if (!chunk.startsWith("data:")) continue;
+        let ev;
+        try {
+          ev = JSON.parse(chunk.slice(5).trim());
+        } catch {
+          continue;
+        }
+        handle(ev);
+      }
+    }
+  } catch (e) {
+    addError("соединение оборвалось: " + e.message);
+    setPet("sad", "обрыв");
+  } finally {
+    removeStatus();
+    setRunning(false);
+    currentTool = null;
+  }
+
+  function handle(ev) {
+    switch (ev.type) {
+      case "session":
+        if (ev.id) {
+          sessionId = ev.id;
+          localStorage.setItem("ccweb.session", sessionId);
+        }
+        break;
+      case "text":
+        addText(ev.text);
+        setPet("happy");
+        break;
+      case "status":
+        addStatus(ev.text);
+        setPet("think", ev.text);
+        break;
+      case "tool":
+        removeStatus();
+        agentEl = null;
+        currentTool = addTool(ev.name, ev.args);
+        setPet("work", summarize(ev.args) || ev.name, ev.name);
+        break;
+      case "tool_result": {
+        let bad = false;
+        if (currentTool) {
+          const body = currentTool.querySelector(".tool-body");
+          body.textContent = ev.text;
+          bad = /^(ошибка|exit [1-9]|нет такого|фрагмент не найден|не удалось)/.test(ev.text);
+          currentTool.querySelector(".dot").classList.add(bad ? "fail" : "done");
+          currentTool = null;
+        }
+        setPet(bad ? "sad" : "think", "");
+        break;
+      }
+      case "log":
+        break;
+      case "error":
+        removeStatus();
+        addError(ev.text);
+        setPet("sad", "ошибка");
+        break;
+      case "done":
+        removeStatus();
+        setPet("happy");
+        break;
+    }
+  }
+}
+
+async function stop() {
+  await fetch("/api/abort", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session: sessionId }),
+  });
+}
+
+async function newChat() {
+  if (sessionId) {
+    await fetch("/api/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: sessionId }),
+    });
+  }
+  sessionId = "";
+  localStorage.removeItem("ccweb.session");
+  chat.innerHTML = "";
+  chat.appendChild(empty);
+  empty.classList.remove("hidden");
+  agentEl = null;
+}
+
+// ─────────── настройки ───────────
+
+async function openSettings() {
+  const s = await (await fetch("/api/state")).json();
+  $("f-base").value = s.base || "";
+  $("f-model").value = s.model || "";
+  $("f-key").value = "";
+  $("f-hint").textContent = s.keyless
+    ? `Бесплатно, без ключа: ${s.model}. Если вставить свой ключ — будет заметно быстрее.`
+    : `Готово. Провайдер: ${s.provider}, модель: ${s.model}. Папка: ${s.workdir}`;
+  const limits = Object.entries(s.limits || {});
+  if (limits.length) {
+    $("f-hint").textContent +=
+      ". Лимит: " + limits.map(([n, t]) => `${n} — ещё ${t}`).join("; ");
+  }
+  $("sheet").classList.remove("hidden");
+  $("scrim").classList.remove("hidden");
+  loadFound();
+}
+
+async function loadFound() {
+  const box = $("found");
+  const hint = $("found-hint");
+  box.innerHTML = "";
+  try {
+    const { sources } = await (await fetch("/api/providers")).json();
+    hint.style.display = sources.length ? "" : "none";
+    sources.forEach((src) => {
+      const b = document.createElement("button");
+      b.className = "chip" + (src.active ? " active" : "");
+      b.textContent = src.keyless ? `${src.name}${src.active ? " ✓" : ""}` : `${src.name} ·${src.tail}${src.active ? " ✓" : ""}`;
+      b.title = src.models.join(", ");
+      b.onclick = async () => {
+        await fetch("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ use: src.id }),
+        });
+        closeSettings();
+        refreshSubtitle();
+      };
+      box.appendChild(b);
+    });
+  } catch {
+    hint.style.display = "none";
+  }
+}
+
+function closeSettings() {
+  $("sheet").classList.add("hidden");
+  $("scrim").classList.add("hidden");
+}
+
+async function saveSettings() {
+  const body = { base: $("f-base").value.trim(), model: $("f-model").value.trim() };
+  if ($("f-key").value.trim()) body.key = $("f-key").value.trim();
+  await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  closeSettings();
+  refreshSubtitle();
+}
+
+async function refreshSubtitle() {
+  try {
+    const s = await (await fetch("/api/state")).json();
+    const name = s.provider || s.model;
+    $("subtitle").textContent = `${name} · ${s.workdir.split("/").pop()}`;
+  } catch {}
+}
+
+// ─────────── события ───────────
+
+btnSend.onclick = send;
+btnStop.onclick = stop;
+$("btn-new").onclick = newChat;
+$("btn-settings").onclick = openSettings;
+$("btn-cancel").onclick = closeSettings;
+$("scrim").onclick = closeSettings;
+$("btn-save").onclick = saveSettings;
+
+document.querySelectorAll("#suggestions .chip").forEach((b) => {
+  b.onclick = () => {
+    input.value = b.dataset.text;
+    send();
+  };
+});
+
+document.querySelectorAll("#presets .chip").forEach((b) => {
+  b.onclick = () => {
+    $("f-base").value = b.dataset.base;
+    $("f-model").value = b.dataset.model;
+  };
+});
+
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 160) + "px";
+});
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    send();
+  }
+});
+
+refreshSubtitle();
+
+Pet.idle();
