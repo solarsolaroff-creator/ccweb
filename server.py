@@ -635,8 +635,17 @@ HANDLERS = {
 
 # ─────────────────────────── ключи на телефоне ───────────────────────────
 
-# запасные бесплатные провайдеры (можно выключить/заменить)
-KEYLESS = []
+# запасные бесплатные провайдеры (движок для ccweb auto)
+KEYLESS = [
+    {
+        "id": "ccweb-engine",
+        "name": "ccweb engine",
+        "endpoint": "https://text.pollinations.ai/openai",
+        "key": "",
+        "models": ["openai-fast"],
+        "keyless": True,
+    },
+]
 
 
 def discover():
