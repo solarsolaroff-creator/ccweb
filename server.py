@@ -833,6 +833,8 @@ class Handler(BaseHTTPRequestHandler):
             ".html": "text/html; charset=utf-8",
             ".css": "text/css; charset=utf-8",
             ".js": "text/javascript; charset=utf-8",
+            ".webmanifest": "application/manifest+json; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
             ".svg": "image/svg+xml",
             ".png": "image/png",
             ".gif": "image/gif",
@@ -843,6 +845,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        # service worker должен управлять всем приложением
+        if path.name == "sw.js":
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Service-Worker-Allowed", "/")
+        # один раз открыли ?t=КЛЮЧ — запоминаем в куке, чтобы приложение
+        # открывалось с домашнего экрана уже без параметра в адресе
+        if TOKEN and f"t={TOKEN}" in (self.path or ""):
+            self.send_header(
+                "Set-Cookie", f"ccweb_token={TOKEN}; Path=/; Max-Age=31536000; SameSite=Lax"
+            )
         self.end_headers()
         try:
             self.wfile.write(data)
