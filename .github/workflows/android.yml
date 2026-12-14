@@ -24,6 +24,15 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        continue-on-error: true
+
+      - name: Проверить Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" || true
+          if ! ls "$ANDROID_HOME/platforms" | grep -q "android-34"; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" || true
+          fi
 
       - uses: gradle/actions/setup-gradle@v4
         with:
