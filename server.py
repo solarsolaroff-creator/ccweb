@@ -586,29 +586,8 @@ KEYLESS = [
 
 
 def discover():
-    """Ищет готовые ключи на устройстве: конфиг opencode и его база."""
+    """Находит OpenCode на устройстве (остальные найденные ключи не подмешиваем)."""
     found = []
-
-    try:
-        cfg = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
-        for pid, prov in (cfg.get("providers") or {}).items():
-            settings = prov.get("settings") or {}
-            key = settings.get("apiKey")
-            base = settings.get("baseURL")
-            if key and base:
-                found.append(
-                    {
-                        "id": pid,
-                        "name": prov.get("name") or pid,
-                        "base": base.rstrip("/"),
-                        "endpoint": base.rstrip("/") + "/chat/completions",
-                        "key": key,
-                        "models": list((prov.get("models") or {}).keys()),
-                        "keyless": False,
-                    }
-                )
-    except Exception:
-        pass
 
     try:
         import sqlite3
@@ -662,13 +641,36 @@ def discover():
 
 
 def all_sources():
-    return discover() + KEYLESS
+    items = discover() + KEYLESS
+    cs = custom_source()
+    if cs:
+        # показываем свой ключ в списке тоже
+        if not any(x["id"] == "custom" for x in items):
+            items = [cs] + items
+    return items
 
 
 def find_source(source_id):
+    if source_id == "custom":
+        return custom_source()
     for item in all_sources():
         if item["id"] == source_id:
             return item
+    return None
+
+
+def custom_source():
+    if API_KEY and API_BASE:
+        return {
+            "id": "custom",
+            "name": "своя модель",
+            "endpoint": f"{API_BASE}/chat/completions",
+            "key": API_KEY,
+            "models": [MODEL],
+            "model": MODEL,
+            "base": API_BASE,
+            "keyless": False,
+        }
     return None
 
 
@@ -682,23 +684,15 @@ def provider_chain():
             seen.add(item["id"])
             chain.append(item)
 
-    add(find_source(ACTIVE_ID))
-    # сначала ключи, найденные на устройстве
+    selected = find_source(ACTIVE_ID)
+    if not selected and ACTIVE_ID == "custom":
+        selected = custom_source()
+    add(selected)
+    # OpenCode / найденные на устройстве
     for item in discover():
         add(item)
-    # потом свой ключ, который человек ввёл вручную
-    if API_KEY and API_BASE:
-        add(
-            {
-                "id": "custom",
-                "name": "своя модель",
-                "endpoint": f"{API_BASE}/chat/completions",
-                "key": API_KEY,
-                "models": [MODEL],
-                "model": MODEL,
-                "keyless": False,
-            }
-        )
+    # свой ключ, который человек ввёл вручную
+    add(custom_source())
     # потом бесплатные без ключа
     for item in KEYLESS:
         add(item)
@@ -1172,14 +1166,22 @@ class Handler(BaseHTTPRequestHandler):
                     API_KEY = picked["key"]
                 if picked.get("models"):
                     MODEL = picked["models"][0]
-            if body.get("base"):
-                API_BASE = body["base"].rstrip("/")
-                ACTIVE_ID = ""
-            if body.get("model"):
-                MODEL = body["model"]
-            if body.get("key"):
-                API_KEY = body["key"]
-                ACTIVE_ID = ""
+            # ручные поля (из настроек) — это "свой ключ/провайдер"
+            manual = False
+            if "base" in body:
+                API_BASE = (body.get("base") or "").rstrip("/")
+                manual = True
+            if "model" in body:
+                MODEL = body.get("model") or MODEL
+                manual = True
+            if "key" in body:
+                k = (body.get("key") or "").strip()
+                if k:
+                    API_KEY = k
+                manual = True
+            if manual and not picked:
+                # если указан свой ключ/адрес — используем его как активный провайдер
+                ACTIVE_ID = "custom" if (API_KEY and API_BASE) else (ACTIVE_ID or "opencode")
             MOCK = False
             CONFIG_FILE.write_text(
                 json.dumps(
