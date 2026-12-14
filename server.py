@@ -1002,22 +1002,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorized(self):
         """Защита: мастер CCWEB_TOKEN или выданный API-ключ (с проверкой срока)."""
-        if not TOKEN and not load_api_keys():
+        # локальный режим без мастер-токена — открыто (ключи всё равно можно использовать)
+        if not TOKEN:
             return True
         bearer = self._bearer()
         cookie = self.headers.get("Cookie") or ""
         # мастер-токен
-        if TOKEN:
-            if f"ccweb_token={TOKEN}" in cookie:
-                return True
-            if f"t={TOKEN}" in (self.path or ""):
-                return True
-            if bearer == TOKEN:
-                return True
-        # выданный ключ (может быть и без мастер-токена)
+        if f"ccweb_token={TOKEN}" in cookie:
+            return True
+        if f"t={TOKEN}" in (self.path or ""):
+            return True
+        if bearer == TOKEN:
+            return True
+        # выданный API-ключ
         if bearer and match_api_key(bearer):
             return True
-        # ключ в cookie/query (для удобства)
         m = re.search(r'(?:^|[?&; ])(?:t|ccweb_token)=([^&; ]+)', (self.path or "") + " " + cookie)
         if m and match_api_key(m.group(1)):
             return True
