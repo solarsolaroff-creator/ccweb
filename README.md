@@ -11,6 +11,8 @@ pet, streaming. One Python file. Docker, Railway.
 
 ## Деплой на Railway
 
+Развёрнуто: https://ccweb-production-a936ebd0.up.railway.app/ (вход по `?t=CCWEB_TOKEN`)
+
 1. **New Project → Deploy from GitHub repo** — выбрать этот репозиторий.
    Dockerfile подхватится автоматически.
 2. **Variables**:
