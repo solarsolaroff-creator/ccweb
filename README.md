@@ -1,13 +1,13 @@
 # ccweb
 
-Свой агент для кода в браузере. Один файл на Python, интерфейс на чистом CSS —
-Material You, без сборки и без npm.
+Свой агент для кода в браузере. Один файл на Node.js, интерфейс на чистом CSS —
+Material You, без сборки и без зависимостей.
 
 🇷🇺 Свой Claude Code в браузере: агент с инструментами, Material You, пиксельный
-питомец, стрим. Один Python-файл. Docker, Railway.
+питомец, стрим. Один JS-файл. Docker, Railway.
 
 🇺🇸 Your own Claude Code in the browser: tool-using agent, Material You, pixel
-pet, streaming. One Python file. Docker, Railway.
+pet, streaming. One JS file. Docker, Railway.
 
 ## Деплой на Railway
 
@@ -50,7 +50,7 @@ Chrome / Edge → «Установить приложение» (или «Доб
 ## Локальный запуск
 
 ```sh
-python3 server.py
+node server.js
 ```
 
 Без `PORT` сервер слушает только localhost; порт задаётся `CCWEB_PORT`
@@ -90,7 +90,7 @@ CCWEB_API_BASE=https://openrouter.ai/api/v1 \
 CCWEB_API_KEY=sk-... \
 CCWEB_MODEL=deepseek/deepseek-chat \
 CCWEB_WORKDIR=/путь/к/проекту \
-python3 server.py
+node server.js
 ```
 
 ## Что умеет
@@ -103,7 +103,7 @@ python3 server.py
 ## Файлы
 
 ```
-server.py       цикл агента, инструменты, HTTP и SSE
+server.js       цикл агента, инструменты, HTTP и SSE
 web/index.html  разметка
 web/style.css   Material You, светлая и тёмная тема
 web/app.js      клиент: стрим, markdown, настройки
