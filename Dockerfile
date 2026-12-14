@@ -1,11 +1,15 @@
-FROM node:22-alpine
+FROM python:3.12-alpine
 
 WORKDIR /app
-COPY server.js ./
+
+COPY server.py ./
 COPY web ./web
 
+# на хостинге рабочая папка и настройки должны жить в постоянном томе
 ENV CCWEB_WORKDIR=/data \
-    CCWEB_STORE=/data/.ccweb
+    CCWEB_STORE=/data/.ccweb \
+    PYTHONUNBUFFERED=1
 
 EXPOSE 8080
-CMD ["node", "server.js"]
+
+CMD ["python3", "server.py"]
