@@ -635,25 +635,8 @@ HANDLERS = {
 
 # ─────────────────────────── ключи на телефоне ───────────────────────────
 
-# бесплатные провайдеры, которым не нужен ключ (запасные для ccweb auto)
-KEYLESS = [
-    {
-        "id": "pollinations",
-        "name": "Pollinations · бесплатно",
-        "endpoint": "https://text.pollinations.ai/openai",
-        "key": "",
-        "models": ["openai-fast"],
-        "keyless": True,
-    },
-    {
-        "id": "llm7",
-        "name": "LLM7 · бесплатно",
-        "endpoint": "https://api.llm7.io/v1/chat/completions",
-        "key": "",
-        "models": ["default"],
-        "keyless": True,
-    },
-]
+# запасные бесплатные провайдеры (можно выключить/заменить)
+KEYLESS = []
 
 
 def discover():
