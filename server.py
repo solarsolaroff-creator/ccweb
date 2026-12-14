@@ -673,7 +673,7 @@ def find_source(source_id):
 
 
 def provider_chain():
-    """Порядок попыток: выбранный провайдер, своя модель, потом всё остальное."""
+    """Порядок попыток: выбранный, найденные на устройстве, свой ключ, потом бесплатные."""
     chain = []
     seen = set()
 
@@ -683,6 +683,10 @@ def provider_chain():
             chain.append(item)
 
     add(find_source(ACTIVE_ID))
+    # сначала ключи, найденные на устройстве
+    for item in discover():
+        add(item)
+    # потом свой ключ, который человек ввёл вручную
     if API_KEY and API_BASE:
         add(
             {
@@ -695,7 +699,8 @@ def provider_chain():
                 "keyless": False,
             }
         )
-    for item in all_sources():
+    # потом бесплатные без ключа
+    for item in KEYLESS:
         add(item)
     return chain
 
