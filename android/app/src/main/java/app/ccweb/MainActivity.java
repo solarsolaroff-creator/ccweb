@@ -152,6 +152,11 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onKeyDown(int code, KeyEvent e) {
+        // долгое нажатие «Назад» — сменить адрес сервера
+        if (code == KeyEvent.KEYCODE_BACK && e.isLongPress()) {
+            askUrl();
+            return true;
+        }
         if (code == KeyEvent.KEYCODE_BACK && web != null && web.canGoBack()) {
             web.goBack();
             return true;
