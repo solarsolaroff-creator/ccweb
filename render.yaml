@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: ccweb
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: CCWEB_TOKEN
+        sync: false
+      - key: CCWEB_WORKDIR
+        value: /data
+    disk:
+      name: ccweb-data
+      mountPath: /data
+      sizeGB: 1
