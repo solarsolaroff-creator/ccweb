@@ -684,6 +684,72 @@ def request_model(p, messages):
     return msg
 
 
+def request_proxy(p, payload, model_override=None):
+    """Один запрос к провайдеру в режиме OpenAI-совместимого прокси."""
+    model = model_override or p.get("model") or p["models"][0]
+    body = dict(payload)
+    body["model"] = model
+    body.pop("stream", None)  # пока отвечаем одним ответом
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/140.0 Mobile Safari/537.36",
+        "HTTP-Referer": "http://localhost",
+        "X-Title": "ccweb",
+    }
+    if p.get("key"):
+        headers["Authorization"] = f"Bearer {p['key']}"
+    req = urllib.request.Request(p["endpoint"], data=json.dumps(body).encode(), headers=headers)
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        data = json.loads(resp.read().decode())
+    # отмечаем, кто реально ответил
+    data.setdefault("ccweb_provider", p.get("name"))
+    data.setdefault("ccweb_model", model)
+    return data
+
+
+def proxy_chat(payload):
+    """Свой API: один ключ ccweb -> цепочка провайдеров с фоллбеком."""
+    if MOCK:
+        text = mock_model(payload.get("messages") or []).get("content") or "ok"
+        return {
+            "id": f"ccweb-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+            "ccweb_provider": "mock",
+        }
+
+    want_model = (payload.get("model") or "").strip()
+    # "auto"/"ccweb" — пусть выберет цепочка
+    model_override = None if want_model in ("", "auto", "ccweb", "default") else want_model
+
+    problems = []
+    now = time.time()
+    for p in provider_chain():
+        until = LIMITS.get(p["id"], 0)
+        if until > now:
+            problems.append(f"{p['name']}: лимит, ещё {human_eta(until - now)}")
+            continue
+        for _attempt in range(3):
+            try:
+                return request_proxy(p, payload, model_override=model_override)
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="replace")[:600]
+                wait = wait_seconds(e, body)
+                if wait and wait <= 90:
+                    time.sleep(wait + 1)
+                    continue
+                if wait:
+                    LIMITS[p["id"]] = time.time() + wait
+                    problems.append(f"{p['name']}: лимит, ещё {human_eta(wait)}")
+                else:
+                    problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
+                break
+            except Exception as e:
+                problems.append(f"{p['name']}: {type(e).__name__} — {e}")
+                break
+    raise RuntimeError("не удалось получить ответ ни от одного провайдера:\n" + "\n".join(problems))
+
+
 def call_model(messages, emit=None):
     if MOCK:
         return mock_model(messages)
@@ -846,6 +912,9 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if f"t={TOKEN}" in (self.path or ""):
             return True
+        auth = self.headers.get("Authorization") or ""
+        if auth == f"Bearer {TOKEN}":
+            return True
         return False
 
     def deny(self):
@@ -918,6 +987,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/session/"):
             sid = self.path.rsplit("/", 1)[-1].split("?")[0]
             return self.json({"messages": get_session(sid).messages})
+
+        # Свой OpenAI-совместимый API (один ключ ccweb -> цепочка провайдеров)
+        if self.path.startswith("/v1/models"):
+            models = []
+            seen = set()
+            for s in all_sources():
+                for m in s.get("models") or []:
+                    mid = m if ("/" in m or s["id"] == "custom") else f"{s['id']}/{m}"
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    models.append({"id": mid, "object": "model", "owned_by": s.get("name")})
+            for mid in ("auto", "ccweb"):
+                models.insert(0, {"id": mid, "object": "model", "owned_by": "ccweb"})
+            return self.json({"object": "list", "data": models})
+
         return self.static()
 
     def do_POST(self):
@@ -925,6 +1010,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.deny()
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+
+        # Свой OpenAI-совместимый API: можно подключить как обычный провайдер
+        if self.path.startswith("/v1/chat/completions"):
+            try:
+                data = proxy_chat(body)
+                return self.json(data)
+            except Exception as e:
+                return self.json({"error": {"message": str(e)[:500], "type": "ccweb_error"}}, 502)
 
         if self.path == "/api/config":
             global API_BASE, API_KEY, MODEL, MOCK, ACTIVE_ID
