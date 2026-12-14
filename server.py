@@ -635,8 +635,16 @@ HANDLERS = {
 
 # ─────────────────────────── ключи на телефоне ───────────────────────────
 
-# бесплатные провайдеры, которым не нужен ключ
+# бесплатные провайдеры, которым не нужен ключ (запасные для ccweb auto)
 KEYLESS = [
+    {
+        "id": "pollinations",
+        "name": "Pollinations · бесплатно",
+        "endpoint": "https://text.pollinations.ai/openai",
+        "key": "",
+        "models": ["openai-fast"],
+        "keyless": True,
+    },
     {
         "id": "llm7",
         "name": "LLM7 · бесплатно",
