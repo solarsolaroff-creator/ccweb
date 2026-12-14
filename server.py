@@ -216,6 +216,96 @@ TOKEN = os.environ.get("CCWEB_TOKEN", "")
 MAX_STEPS = int(os.environ.get("CCWEB_MAX_STEPS", "30"))
 WORKDIR = Path(os.environ.get("CCWEB_WORKDIR", os.getcwd())).resolve()
 
+# ─────────────────────────── API-ключи ccweb (срок действия) ───────────────────────────
+
+KEYS_FILE = STORE / "api_keys.json"
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+def load_api_keys():
+    if not KEYS_FILE.exists():
+        return []
+    try:
+        data = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_api_keys(keys):
+    KEYS_FILE.write_text(json.dumps(keys, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(KEYS_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def key_not_expired(item, now=None):
+    now = _now_ms() if now is None else now
+    exp = item.get("expires_at")
+    return exp is None or int(exp) > now
+
+
+def issue_api_key(name, days):
+    """days: 7, 90, None/'never' -> бессрочно."""
+    now = _now_ms()
+    if days in (None, "", "never", 0, "0"):
+        expires_at = None
+        days_val = None
+    else:
+        days_val = int(days)
+        expires_at = now + days_val * 24 * 60 * 60 * 1000
+    item = {
+        "id": uuid.uuid4().hex[:12],
+        "name": (name or "ключ").strip()[:60] or "ключ",
+        "key": "ccw_" + uuid.uuid4().hex + uuid.uuid4().hex[:8],
+        "created_at": now,
+        "expires_at": expires_at,
+        "days": days_val,
+    }
+    keys = load_api_keys()
+    keys.append(item)
+    save_api_keys(keys)
+    return item
+
+
+def match_api_key(token):
+    if not token:
+        return None
+    now = _now_ms()
+    for item in load_api_keys():
+        if item.get("key") == token and key_not_expired(item, now):
+            return item
+    return None
+
+
+def public_key(item, now=None):
+    now = _now_ms() if now is None else now
+    exp = item.get("expires_at")
+    if exp is None:
+        status = "active"
+        left = None
+    elif int(exp) > now:
+        status = "active"
+        left = max(0, int((int(exp) - now) / 1000))
+    else:
+        status = "expired"
+        left = 0
+    k = item.get("key") or ""
+    return {
+        "id": item.get("id"),
+        "name": item.get("name"),
+        "preview": (k[:8] + "…" + k[-4:]) if len(k) > 12 else "***",
+        "created_at": item.get("created_at"),
+        "expires_at": exp,
+        "days": item.get("days"),
+        "status": status,
+        "expires_in_seconds": left,
+    }
+
 MAX_TOOL_OUTPUT = 30_000
 MAX_READ_LINES = 2000
 BASH_TIMEOUT = 120
@@ -904,16 +994,32 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
-    def authorized(self):
-        """Простая защита для публичного хостинга: CCWEB_TOKEN."""
-        if not TOKEN:
-            return True
-        if f"ccweb_token={TOKEN}" in (self.headers.get("Cookie") or ""):
-            return True
-        if f"t={TOKEN}" in (self.path or ""):
-            return True
+    def _bearer(self):
         auth = self.headers.get("Authorization") or ""
-        if auth == f"Bearer {TOKEN}":
+        if auth.startswith("Bearer "):
+            return auth[7:].strip()
+        return ""
+
+    def authorized(self):
+        """Защита: мастер CCWEB_TOKEN или выданный API-ключ (с проверкой срока)."""
+        if not TOKEN and not load_api_keys():
+            return True
+        bearer = self._bearer()
+        cookie = self.headers.get("Cookie") or ""
+        # мастер-токен
+        if TOKEN:
+            if f"ccweb_token={TOKEN}" in cookie:
+                return True
+            if f"t={TOKEN}" in (self.path or ""):
+                return True
+            if bearer == TOKEN:
+                return True
+        # выданный ключ (может быть и без мастер-токена)
+        if bearer and match_api_key(bearer):
+            return True
+        # ключ в cookie/query (для удобства)
+        m = re.search(r'(?:^|[?&; ])(?:t|ccweb_token)=([^&; ]+)', (self.path or "") + " " + cookie)
+        if m and match_api_key(m.group(1)):
             return True
         return False
 
@@ -972,6 +1078,11 @@ class Handler(BaseHTTPRequestHandler):
                     ]
                 }
             )
+        if self.path.startswith("/api/keys"):
+            now = _now_ms()
+            keys = [public_key(k, now) for k in load_api_keys()]
+            keys.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+            return self.json({"keys": keys})
         if self.path.startswith("/api/catalog"):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             try:
@@ -1018,6 +1129,33 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(data)
             except Exception as e:
                 return self.json({"error": {"message": str(e)[:500], "type": "ccweb_error"}}, 502)
+
+        # Управление API-ключами (срок: 7 дней / 90 дней / бессрочно)
+        if self.path == "/api/keys":
+            name = (body.get("name") or "ключ").strip()[:60]
+            days = body.get("days")
+            if days in ("never", "none", "null", "", None):
+                days = None
+            else:
+                try:
+                    days = int(days)
+                except Exception:
+                    return self.json({"error": "days должен быть 7, 90 или never"}, 400)
+                if days not in (7, 90):
+                    return self.json({"error": "разрешён срок: 7, 90 или never"}, 400)
+            item = issue_api_key(name, days)
+            pub = public_key(item)
+            pub["key"] = item["key"]  # показываем один раз
+            return self.json({"ok": True, "item": pub})
+
+        if self.path == "/api/keys/delete":
+            kid = (body.get("id") or "").strip()
+            keys = load_api_keys()
+            new = [k for k in keys if k.get("id") != kid]
+            if len(new) == len(keys):
+                return self.json({"error": "ключ не найден"}, 404)
+            save_api_keys(new)
+            return self.json({"ok": True})
 
         if self.path == "/api/config":
             global API_BASE, API_KEY, MODEL, MOCK, ACTIVE_ID

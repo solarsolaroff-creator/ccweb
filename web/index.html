@@ -103,6 +103,27 @@
     <button class="chip" data-base="http://127.0.0.1:11434/v1" data-model="qwen2.5-coder">Ollama</button>
   </div>
 
+  <hr style="border:none;border-top:1px solid var(--outline-variant,#49454f);margin:16px 0 12px">
+  <h3 style="margin:0 0 8px;font:500 1rem/1.3 system-ui">API-ключи (для своего API)</h3>
+  <p class="hint" style="margin:0 0 10px">Ключ даёт доступ к <code>/v1/chat/completions</code>. Можно выдать на срок или навсегда.</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+    <label class="field" style="flex:1;min-width:120px;margin:0">
+      <span>Название</span>
+      <input id="k-name" placeholder="мой ключ">
+    </label>
+    <label class="field" style="width:140px;margin:0">
+      <span>Срок</span>
+      <select id="k-days" style="width:100%;padding:12px;border-radius:12px;border:1px solid var(--outline,#79747e);background:var(--surface-container-high,#2b2930);color:inherit;font:inherit">
+        <option value="7">7 дней</option>
+        <option value="90">90 дней</option>
+        <option value="never">Бессрочно</option>
+      </select>
+    </label>
+    <button class="btn-filled" id="btn-key-create" type="button" style="height:44px">Создать</button>
+  </div>
+  <p class="hint" id="k-new" style="display:none;margin:10px 0 0;word-break:break-all"></p>
+  <div id="k-list" style="margin-top:10px;display:flex;flex-direction:column;gap:8px"></div>
+
   <div class="sheet-actions">
     <button class="btn-text" id="btn-cancel">Отмена</button>
     <button class="btn-filled" id="btn-save">Сохранить</button>

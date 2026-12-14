@@ -293,6 +293,7 @@ async function openSettings() {
   $("sheet").classList.remove("hidden");
   $("scrim").classList.remove("hidden");
   loadFound();
+  loadKeys();
 }
 
 async function loadFound() {
@@ -348,6 +349,64 @@ async function refreshSubtitle() {
   } catch {}
 }
 
+// ─────────── API-ключи ───────────
+
+function fmtKeyTime(ms) {
+  if (!ms) return "бессрочно";
+  const d = new Date(ms);
+  return d.toLocaleDateString("ru-RU");
+}
+
+async function loadKeys() {
+  const box = $("k-list");
+  if (!box) return;
+  try {
+    const data = await (await fetch("/api/keys")).json();
+    const keys = data.keys || [];
+    if (!keys.length) {
+      box.innerHTML = '<span class="hint">Ключей пока нет.</span>';
+      return;
+    }
+    box.innerHTML = keys.map((k) => {
+      const exp = k.status === "expired"
+        ? '<span style="color:#f2b8b5">истёк</span>'
+        : (k.expires_at ? `до ${fmtKeyTime(k.expires_at)}` : "бессрочно");
+      return `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:14px;background:var(--surface-container-high,#2b2930)">
+        <div style="min-width:0">
+          <div style="font:500 0.9rem/1.3 system-ui">${escapeHtml(k.name || "ключ")}</div>
+          <div class="hint" style="margin:2px 0 0">${escapeHtml(k.preview || "")} · ${exp}</div>
+        </div>
+        <button class="btn-text" data-del="${escapeHtml(k.id)}" style="padding:8px 10px">Удалить</button>
+      </div>`;
+    }).join("");
+    box.querySelectorAll("[data-del]").forEach((b) => {
+      b.onclick = async () => {
+        await fetch("/api/keys/delete", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({id: b.dataset.del}) });
+        loadKeys();
+      };
+    });
+  } catch (e) {
+    box.innerHTML = '<span class="hint">Не удалось загрузить ключи.</span>';
+  }
+}
+
+async function createKey() {
+  const name = $("k-name").value.trim() || "ключ";
+  const days = $("k-days").value;
+  const r = await fetch("/api/keys", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({name, days}) });
+  const data = await r.json();
+  const out = $("k-new");
+  if (data.item && data.item.key) {
+    out.style.display = "block";
+    out.textContent = "Ключ (сохрани, он показывается один раз): " + data.item.key;
+    $("k-name").value = "";
+    loadKeys();
+  } else {
+    out.style.display = "block";
+    out.textContent = "Ошибка: " + (data.error || "не удалось создать");
+  }
+}
+
 // ─────────── события ───────────
 
 btnSend.onclick = send;
@@ -357,6 +416,8 @@ $("btn-settings").onclick = openSettings;
 $("btn-cancel").onclick = closeSettings;
 $("scrim").onclick = closeSettings;
 $("btn-save").onclick = saveSettings;
+const btnKeyCreate = $("btn-key-create");
+if (btnKeyCreate) btnKeyCreate.onclick = createKey;
 
 document.querySelectorAll("#suggestions .chip").forEach((b) => {
   b.onclick = () => {
