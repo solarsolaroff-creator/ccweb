@@ -485,9 +485,12 @@ TOOLS = [
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next"}
 
 
+SANDBOX = os.environ.get("CCWEB_SANDBOX", "0") == "1"  # 1 = ограничить папкой проекта
+
+
 def safe_path(raw: str) -> Path:
     p = (WORKDIR / raw).resolve() if not os.path.isabs(raw) else Path(raw).resolve()
-    if WORKDIR not in p.parents and p != WORKDIR:
+    if SANDBOX and WORKDIR not in p.parents and p != WORKDIR:
         raise ValueError(f"путь вне папки проекта: {raw}")
     return p
 
