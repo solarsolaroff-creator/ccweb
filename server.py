@@ -691,6 +691,11 @@ def provider_chain():
     def add(item):
         if not item or item.get("builtin"):
             return
+        sig = (item.get("endpoint") or item.get("base") or "", item.get("key") or "", item.get("id") or "")
+        # не добавляем дубликат того же ключа/эндпоинта
+        for x in chain:
+            if (x.get("endpoint") or x.get("base") or "", x.get("key") or "") == (sig[0], sig[1]) and sig[1]:
+                return
         if item["id"] not in seen:
             seen.add(item["id"])
             chain.append(item)
@@ -763,11 +768,32 @@ def wait_seconds(e, body):
     return None
 
 
+def _plain_messages(messages):
+    """Убирает tool-вызовы из истории (для провайдеров без нормальной поддержки tools)."""
+    out = []
+    for m in messages:
+        role = m.get("role")
+        if role == "tool":
+            content = str(m.get("content") or "")
+            out.append({"role": "user", "content": f"[результат инструмента]\n{content[:2000]}"})
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            text = m.get("content") or ""
+            names = ", ".join((tc.get("function") or {}).get("name", "?") for tc in (m.get("tool_calls") or []))
+            out.append({"role": "assistant", "content": (text + f"\n[вызваны инструменты: {names}]").strip()})
+            continue
+        # оставляем только простые поля
+        clean = {"role": role, "content": m.get("content") or ""}
+        if role == "system":
+            clean = {"role": "system", "content": m.get("content") or ""}
+        out.append(clean)
+    return out
+
+
 def _shrink_messages(messages, limit_chars=12000):
     """Сжимает историю для бесплатных провайдеров с лимитом prompt."""
     sys = [m for m in messages if m.get("role") == "system"][:1]
     rest = [m for m in messages if m.get("role") != "system"]
-    # оставляем последние сообщения
     kept = []
     total = sum(len(json.dumps(m, ensure_ascii=False)) for m in sys)
     for m in reversed(rest):
@@ -808,26 +834,37 @@ def request_model(p, messages):
         with urllib.request.urlopen(req, timeout=180) as resp:
             return json.loads(resp.read().decode())
 
+    def _is_too_long(code, body):
+        b = (body or "").lower()
+        return code == 413 or "too long" in b or "prompt too" in b
+
+    def _is_tool_error(code, body):
+        b = (body or "").lower()
+        return code == 400 and ("tool" in b or "function call" in b or "tool_calls" in b)
+
     try:
         data = _post(payload)
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")[:800]
-        # слишком длинный prompt — пробуем сжатый запрос без лишней истории/инструментов
-        if e.code == 413 or "too long" in body.lower() or "prompt too" in body.lower():
+        if _is_too_long(e.code, body):
             compact = dict(payload)
             compact["messages"] = _shrink_messages(full_messages, 10000)
             try:
                 data = _post(compact)
             except urllib.error.HTTPError as e2:
                 body2 = e2.read().decode(errors="replace")[:800]
-                if e2.code == 413 or "too long" in body2.lower():
+                if _is_too_long(e2.code, body2) or _is_tool_error(e2.code, body2):
                     compact.pop("tools", None)
-                    compact["messages"] = _shrink_messages(full_messages, 6000)
+                    compact["messages"] = _shrink_messages(_plain_messages(full_messages), 6000)
                     data = _post(compact)
                 else:
                     raise urllib.error.HTTPError(e2.url, e2.code, e2.reason, e2.headers, io.BytesIO(body2.encode("utf-8", errors="replace")))
+        elif _is_tool_error(e.code, body):
+            compact = dict(payload)
+            compact.pop("tools", None)
+            compact["messages"] = _shrink_messages(_plain_messages(full_messages), 10000)
+            data = _post(compact)
         else:
-            # пробрасываем так, чтобы call_model() мог прочитать тело
             raise urllib.error.HTTPError(e.url, e.code, e.reason, e.headers, io.BytesIO(body.encode("utf-8", errors="replace")))
 
     msg = data["choices"][0]["message"]
