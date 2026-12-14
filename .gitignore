@@ -3,3 +3,9 @@ __pycache__/
 *.db
 *.log
 .ccweb/
+.gradle/
+android/build/
+android/app/build/
+android/.gradle/
+local.properties
+out/

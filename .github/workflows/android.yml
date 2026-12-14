@@ -1,0 +1,59 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Собрать debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Переименовать
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk out/ccapp.apk
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccapp-apk
+          path: out/ccapp.apk
+          if-no-files-found: error
+
+      - name: Приложить к релизу (только на теге)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/ccapp.apk
+          name: ccapp ${{ github.ref_name }}
+          body: |
+            ccapp — Android-приложение ccweb.
+
+            Установи APK, при первом запуске вставь адрес своего ccweb
+            (например, `https://мой-проект.up.railway.app`) и пароль доступа.
+          fail_on_unmatched_files: true
