@@ -14,6 +14,7 @@ ccweb — свой Claude Code для веба.
 """
 
 import html
+import io
 import json
 import os
 import re
@@ -385,19 +386,10 @@ MAX_TOOL_OUTPUT = 30_000
 MAX_READ_LINES = 2000
 BASH_TIMEOUT = 120
 
-SYSTEM_PROMPT = """Ты — ccweb, агент-программист, работающий прямо в папке проекта пользователя.
-
-Ты не советчик, а исполнитель. Если задача требует изменений в коде — читай файлы,
-правь их и запускай команды. Не спрашивай разрешения на очевидные шаги.
-
-Правила:
-- Сначала осмотрись: посмотри структуру проекта и нужные файлы, потом действуй.
-- Правь файлы точечно через edit, а не переписывай целые файлы через write.
-- После изменений проверяй результат: запусти тесты, сборку или сам скрипт.
-- Не выдумывай содержимое файлов — читай их.
-- Если что-то не работает, читай ошибку целиком и исправляй причину, а не симптом.
-- Отвечай на языке пользователя. Коротко, по делу, без воды.
-- В конце работы кратко скажи, что сделано и как это проверить."""
+SYSTEM_PROMPT = """Ты — ccweb, агент-программист в папке проекта пользователя.
+Действуй сам: читай файлы, правь точечно (edit), запускай команды, проверяй результат.
+Не выдумывай содержимое файлов. Ошибки читай целиком и чини причину.
+Отвечай кратко, на языке пользователя. В конце скажи что сделано и как проверить."""
 
 # ─────────────────────────── инструменты ───────────────────────────
 
@@ -771,25 +763,73 @@ def wait_seconds(e, body):
     return None
 
 
+def _shrink_messages(messages, limit_chars=12000):
+    """Сжимает историю для бесплатных провайдеров с лимитом prompt."""
+    sys = [m for m in messages if m.get("role") == "system"][:1]
+    rest = [m for m in messages if m.get("role") != "system"]
+    # оставляем последние сообщения
+    kept = []
+    total = sum(len(json.dumps(m, ensure_ascii=False)) for m in sys)
+    for m in reversed(rest):
+        s = json.dumps(m, ensure_ascii=False)
+        if len(s) > 4000:
+            m = dict(m)
+            if isinstance(m.get("content"), str):
+                m["content"] = m["content"][:3000] + "\n...(обрезано)"
+            s = json.dumps(m, ensure_ascii=False)
+        if kept and total + len(s) > limit_chars:
+            continue
+        kept.append(m)
+        total += len(s)
+    kept.reverse()
+    return sys + kept
+
+
 def request_model(p, messages):
     model = p.get("model") or p["models"][0]
+    full_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
     payload = {
         "model": model,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
+        "messages": full_messages,
         "tools": TOOLS,
     }
     headers = {
         "Content-Type": "application/json",
-        # многие шлюзы (в том числе opencode.ai) режут запросы без браузерного UA
+        # многие шлюзы режут запросы без браузерного UA
         "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/140.0 Mobile Safari/537.36",
         "HTTP-Referer": "http://localhost",
         "X-Title": "ccweb",
     }
     if p.get("key"):
         headers["Authorization"] = f"Bearer {p['key']}"
-    req = urllib.request.Request(p["endpoint"], data=json.dumps(payload).encode(), headers=headers)
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        data = json.loads(resp.read().decode())
+
+    def _post(pl):
+        req = urllib.request.Request(p["endpoint"], data=json.dumps(pl).encode(), headers=headers)
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            return json.loads(resp.read().decode())
+
+    try:
+        data = _post(payload)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")[:800]
+        # слишком длинный prompt — пробуем сжатый запрос без лишней истории/инструментов
+        if e.code == 413 or "too long" in body.lower() or "prompt too" in body.lower():
+            compact = dict(payload)
+            compact["messages"] = _shrink_messages(full_messages, 10000)
+            try:
+                data = _post(compact)
+            except urllib.error.HTTPError as e2:
+                body2 = e2.read().decode(errors="replace")[:800]
+                if e2.code == 413 or "too long" in body2.lower():
+                    compact.pop("tools", None)
+                    compact["messages"] = _shrink_messages(full_messages, 6000)
+                    data = _post(compact)
+                else:
+                    raise urllib.error.HTTPError(e2.url, e2.code, e2.reason, e2.headers, io.BytesIO(body2.encode("utf-8", errors="replace")))
+        else:
+            # пробрасываем так, чтобы call_model() мог прочитать тело
+            raise urllib.error.HTTPError(e.url, e.code, e.reason, e.headers, io.BytesIO(body.encode("utf-8", errors="replace")))
+
     msg = data["choices"][0]["message"]
     msg.setdefault("role", "assistant")
     return msg
