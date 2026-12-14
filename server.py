@@ -219,6 +219,7 @@ WORKDIR = Path(os.environ.get("CCWEB_WORKDIR", os.getcwd())).resolve()
 # ─────────────────────────── API-ключи ccweb (срок действия) ───────────────────────────
 
 KEYS_FILE = STORE / "api_keys.json"
+PROVIDERS_FILE = STORE / "providers.json"
 
 
 def _now_ms():
@@ -241,6 +242,80 @@ def save_api_keys(keys):
         os.chmod(KEYS_FILE, 0o600)
     except Exception:
         pass
+
+
+def load_saved_providers():
+    if not PROVIDERS_FILE.exists():
+        return []
+    try:
+        data = json.loads(PROVIDERS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_saved_providers(items):
+    PROVIDERS_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(PROVIDERS_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def upsert_saved_provider(name, base, key, model):
+    base = (base or "").rstrip("/")
+    key = (key or "").strip()
+    model = (model or "").strip()
+    if not (base and key):
+        return None
+    items = load_saved_providers()
+    # обновляем если уже есть такой base+model или base+key
+    found = None
+    for it in items:
+        if (it.get("base") or "").rstrip("/") == base and (it.get("key") == key or it.get("model") == model):
+            found = it
+            break
+    if found:
+        found["name"] = name or found.get("name") or "свой ключ"
+        found["base"] = base
+        found["key"] = key
+        found["model"] = model or found.get("model") or "default"
+        found["updated_at"] = _now_ms()
+        save_saved_providers(items)
+        return found
+    item = {
+        "id": "user-" + uuid.uuid4().hex[:10],
+        "name": name or "свой ключ",
+        "base": base,
+        "key": key,
+        "model": model or "default",
+        "created_at": _now_ms(),
+        "updated_at": _now_ms(),
+    }
+    items.append(item)
+    save_saved_providers(items)
+    return item
+
+
+def saved_provider_sources():
+    out = []
+    for it in load_saved_providers():
+        base = (it.get("base") or "").rstrip("/")
+        key = it.get("key") or ""
+        if not (base and key):
+            continue
+        out.append({
+            "id": it.get("id") or ("user-" + uuid.uuid4().hex[:8]),
+            "name": it.get("name") or "свой ключ",
+            "base": base,
+            "endpoint": base + "/chat/completions",
+            "key": key,
+            "models": [it.get("model") or "default"],
+            "model": it.get("model") or "default",
+            "keyless": False,
+            "user_saved": True,
+        })
+    return out
 
 
 def key_not_expired(item, now=None):
@@ -579,16 +654,20 @@ def discover():
 
 
 def all_sources():
-    items = discover() + KEYLESS
+    items = []
+    # сохранённые пользователем ключи от нейросетей
+    items.extend(saved_provider_sources())
     cs = custom_source()
-    if cs:
-        # показываем свой ключ в списке тоже
-        if not any(x["id"] == "custom" for x in items):
-            items = [cs] + items
+    if cs and not any(x.get("key") == cs.get("key") and x.get("base") == cs.get("base") for x in items):
+        items.append(cs)
+    items.extend(discover())
+    items.extend(KEYLESS)
     return items
 
 
 def find_source(source_id):
+    if source_id == "ccweb":
+        return {"id": "ccweb", "name": "ccweb (авто)", "base": "", "endpoint": "", "key": "", "models": ["auto"], "keyless": True, "builtin": True}
     if source_id == "custom":
         return custom_source()
     for item in all_sources():
@@ -613,12 +692,14 @@ def custom_source():
 
 
 def provider_chain():
-    """Порядок попыток: выбранный, найденные на устройстве, свой ключ, потом бесплатные."""
+    """Порядок попыток: выбранный, сохранённые ключи, свой ключ, потом бесплатные."""
     chain = []
     seen = set()
 
     def add(item):
-        if item and item["id"] not in seen:
+        if not item or item.get("builtin"):
+            return
+        if item["id"] not in seen:
             seen.add(item["id"])
             chain.append(item)
 
@@ -626,6 +707,9 @@ def provider_chain():
     if not selected and ACTIVE_ID == "custom":
         selected = custom_source()
     add(selected)
+    # сохранённые пользователем ключи от нейросетей
+    for item in saved_provider_sources():
+        add(item)
     # найденные на устройстве
     for item in discover():
         add(item)
@@ -1042,22 +1126,28 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/status"):
             return self.json(status_payload())
         if self.path.startswith("/api/providers"):
-            return self.json(
+            sources = [
                 {
-                    "sources": [
-                        {
-                            "id": s["id"],
-                            "name": s["name"],
-                            "base": s.get("base") or s["endpoint"],
-                            "models": s["models"][:4],
-                            "tail": (s.get("key") or "")[-4:],
-                            "keyless": bool(s.get("keyless")),
-                            "active": s["id"] == ACTIVE_ID,
-                        }
-                        for s in all_sources()
-                    ]
+                    "id": "ccweb",
+                    "name": "ccweb (авто)",
+                    "base": "",
+                    "models": ["auto"],
+                    "tail": "",
+                    "keyless": True,
+                    "active": ACTIVE_ID == "ccweb",
                 }
-            )
+            ]
+            for s in all_sources():
+                sources.append({
+                    "id": s["id"],
+                    "name": s["name"],
+                    "base": s.get("base") or s["endpoint"],
+                    "models": s["models"][:4],
+                    "tail": (s.get("key") or "")[-4:],
+                    "keyless": bool(s.get("keyless")),
+                    "active": s["id"] == ACTIVE_ID,
+                })
+            return self.json({"sources": sources})
         if self.path.startswith("/api/keys"):
             now = _now_ms()
             keys = [public_key(k, now) for k in load_api_keys()]
@@ -1163,7 +1253,11 @@ class Handler(BaseHTTPRequestHandler):
                 manual = True
             if manual and not picked:
                 # если указан свой ключ/адрес — используем его как активный провайдер
-                ACTIVE_ID = "custom" if (API_KEY and API_BASE) else (ACTIVE_ID or "pollinations")
+                if API_KEY and API_BASE:
+                    saved = upsert_saved_provider(body.get("name") or "свой ключ", API_BASE, API_KEY, MODEL)
+                    ACTIVE_ID = (saved or {}).get("id") or "custom"
+                else:
+                    ACTIVE_ID = ACTIVE_ID or "ccweb"
             MOCK = False
             CONFIG_FILE.write_text(
                 json.dumps(
@@ -1368,9 +1462,9 @@ def cli(argv):
 def main():
     global ACTIVE_ID
     if not ACTIVE_ID:
-        ACTIVE_ID = "custom" if (API_KEY and API_BASE) else "llm7"
+        ACTIVE_ID = "ccweb"
     active = find_source(ACTIVE_ID) or custom_source()
-    print(f"ccweb  провайдер={(active or {}).get('name') or 'авто (перебор)'}  папка={WORKDIR}")
+    print(f"ccweb  провайдер={(active or {}).get('name') or 'ccweb (авто)'}  папка={WORKDIR}")
     print(f"открой http://{HOST}:{PORT}")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 
