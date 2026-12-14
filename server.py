@@ -77,7 +77,6 @@ AGGREGATORS = {
     "edenai",
     "helicone",
     "llm7",
-    "pollinations",
 }
 
 
@@ -207,7 +206,7 @@ API_BASE = os.environ.get("CCWEB_API_BASE", _saved.get("base") or "https://openr
 API_KEY = os.environ.get("CCWEB_API_KEY", _saved.get("key") or "")
 MODEL = os.environ.get("CCWEB_MODEL", _saved.get("model") or "deepseek/deepseek-chat")
 MOCK = os.environ.get("CCWEB_MOCK", "") == "1"
-# id провайдера, выбранного в настройках (например "pollinations" или "my-routerai")
+# id провайдера, выбранного в настройках
 ACTIVE_ID = os.environ.get("CCWEB_PROVIDER", _saved.get("provider") or "")
 PORT = int(os.environ.get("PORT") or os.environ.get("CCWEB_PORT", "8777"))
 # на хостинге (Railway и т.п.) надо слушать 0.0.0.0, на телефоне — только localhost
@@ -563,14 +562,6 @@ HANDLERS = {
 
 # бесплатные провайдеры, которым не нужен ключ
 KEYLESS = [
-    {
-        "id": "pollinations",
-        "name": "Pollinations · бесплатно",
-        "endpoint": "https://text.pollinations.ai/openai",
-        "key": "",
-        "models": ["openai-fast"],
-        "keyless": True,
-    },
     {
         "id": "llm7",
         "name": "LLM7 · бесплатно",
@@ -1377,7 +1368,7 @@ def cli(argv):
 def main():
     global ACTIVE_ID
     if not ACTIVE_ID:
-        ACTIVE_ID = "pollinations"
+        ACTIVE_ID = "custom" if (API_KEY and API_BASE) else "llm7"
     active = find_source(ACTIVE_ID) or custom_source()
     print(f"ccweb  провайдер={(active or {}).get('name') or 'авто (перебор)'}  папка={WORKDIR}")
     print(f"открой http://{HOST}:{PORT}")
