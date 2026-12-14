@@ -18,7 +18,6 @@ pet, streaming. One Python file. Docker, Railway.
      команды на сервере. Вход: `https://адрес/?t=ПАРОЛЬ`
    - `CCWEB_WORKDIR=/data` — папка, в которой работает агент
    - по желанию свой ключ: `CCWEB_API_BASE`, `CCWEB_API_KEY`, `CCWEB_MODEL`
-     (для OpenCode Zen можно просто `OPENCODE_API_KEY`)
 3. **Volumes → Add** — смонтировать в `/data`, иначе файлы и сессии пропадут
    при перезапуске.
 4. **Settings → Networking → Generate Domain**.
@@ -46,7 +45,7 @@ Chrome / Edge → «Установить приложение» (или «Доб
 
 
 Без ключа работает бесплатная модель (Pollinations, примерно 1 запрос в 45
-секунд). Модели OpenCode Free подхватываются с устройства автоматически.
+секунд). Можно подключить любой OpenAI-совместимый API.
 
 ## Локальный запуск
 

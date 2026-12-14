@@ -561,10 +561,6 @@ HANDLERS = {
 
 # ─────────────────────────── ключи на телефоне ───────────────────────────
 
-OPENCODE_JSON = APP_HOME / ".config" / "opencode" / "opencode.json"
-OPENCODE_DB = APP_HOME / ".local" / "share" / "opencode" / "opencode.db"
-
-
 # бесплатные провайдеры, которым не нужен ключ
 KEYLESS = [
     {
@@ -587,58 +583,8 @@ KEYLESS = [
 
 
 def discover():
-    """Находит OpenCode на устройстве (остальные найденные ключи не подмешиваем)."""
-    found = []
-
-    try:
-        import sqlite3
-
-        db = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True)
-        row = db.execute("select value from credential where label='OpenCode Console'").fetchone()
-        db.close()
-        if row:
-            key = json.loads(row[0]).get("key")
-            if key:
-                found.append(
-                    {
-                        "id": "opencode",
-                        "name": "OpenCode Zen",
-                        "base": "https://opencode.ai/zen/v1",
-                        "endpoint": "https://opencode.ai/zen/v1/chat/completions",
-                        "key": key,
-                        "models": [
-                            "deepseek-v4.1-flash-free",
-                            "mimo-v2.6-flash-free",
-                            "flint-v1.1-free",
-                            "nemotron-3.5-lightning-free",
-                        ],
-                        "keyless": False,
-                    }
-                )
-    except Exception:
-        pass
-
-    # ключ из окружения (удобно на Railway / сервере)
-    env_opencode = os.environ.get("OPENCODE_API_KEY") or os.environ.get("CCWEB_OPENCODE_KEY") or ""
-    if env_opencode and not any(x["id"] == "opencode" for x in found):
-        found.append(
-            {
-                "id": "opencode",
-                "name": "OpenCode Zen",
-                "base": "https://opencode.ai/zen/v1",
-                "endpoint": "https://opencode.ai/zen/v1/chat/completions",
-                "key": env_opencode,
-                "models": [
-                    "deepseek-v4.1-flash-free",
-                    "mimo-v2.6-flash-free",
-                    "flint-v1.1-free",
-                    "nemotron-3.5-lightning-free",
-                ],
-                "keyless": False,
-            }
-        )
-
-    return found
+    """Авто-найденные ключи на устройстве (сейчас отключено)."""
+    return []
 
 
 def all_sources():
@@ -689,7 +635,7 @@ def provider_chain():
     if not selected and ACTIVE_ID == "custom":
         selected = custom_source()
     add(selected)
-    # OpenCode / найденные на устройстве
+    # найденные на устройстве
     for item in discover():
         add(item)
     # свой ключ, который человек ввёл вручную
@@ -1226,7 +1172,7 @@ class Handler(BaseHTTPRequestHandler):
                 manual = True
             if manual and not picked:
                 # если указан свой ключ/адрес — используем его как активный провайдер
-                ACTIVE_ID = "custom" if (API_KEY and API_BASE) else (ACTIVE_ID or "opencode")
+                ACTIVE_ID = "custom" if (API_KEY and API_BASE) else (ACTIVE_ID or "pollinations")
             MOCK = False
             CONFIG_FILE.write_text(
                 json.dumps(
@@ -1431,10 +1377,8 @@ def cli(argv):
 def main():
     global ACTIVE_ID
     if not ACTIVE_ID:
-        # по умолчанию — быстрая модель OpenCode, а если её лимит исчерпан,
-        # цепочка сама переключится на бесплатный вариант без ключа
-        ACTIVE_ID = "opencode" if find_source("opencode") else "pollinations"
-    active = find_source(ACTIVE_ID)
+        ACTIVE_ID = "pollinations"
+    active = find_source(ACTIVE_ID) or custom_source()
     print(f"ccweb  провайдер={(active or {}).get('name') or 'авто (перебор)'}  папка={WORKDIR}")
     print(f"открой http://{HOST}:{PORT}")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
