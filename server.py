@@ -205,6 +205,7 @@ if CONFIG_FILE.exists():
 
 API_BASE = os.environ.get("CCWEB_API_BASE", _saved.get("base") or "https://openrouter.ai/api/v1").rstrip("/")
 API_KEY = os.environ.get("CCWEB_API_KEY", _saved.get("key") or "")
+START_TIME = time.time()
 MODEL = os.environ.get("CCWEB_MODEL", _saved.get("model") or "deepseek/deepseek-chat")
 MOCK = os.environ.get("CCWEB_MOCK", "") == "1"
 # id провайдера, выбранного в настройках
@@ -1227,8 +1228,33 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def health_page(self):
+        up = int(time.time() - START_TIME)
+        h, rem = divmod(up, 3600)
+        m, sec = divmod(rem, 60)
+        page = f"""<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>ccweb · health</title>
+<body style='font-family:system-ui;margin:0;background:#141218;color:#e6e0e9;min-height:100vh;display:flex;align-items:center;justify-content:center'>
+<div style='background:#211f26;border-radius:24px;padding:32px 40px;text-align:center;min-width:260px'>
+  <div style='font-size:56px;color:#7bd88f;line-height:1'>●</div>
+  <h1 style='margin:12px 0 4px;font-size:28px'>Всё работает</h1>
+  <p style='margin:0 0 18px;color:#cac4d0'>ccweb отвечает на запросы</p>
+  <div style='color:#cac4d0;font-size:14px'>Аптайм: <b style='color:#e6e0e9'>{h}ч {m}м {sec}с</b></div>
+  <p style='margin:18px 0 0;font-size:13px'><a href='/status' style='color:#d0bcff'>подробный статус</a></p>
+</div></body>""".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        try:
+            self.wfile.write(page)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
         if self.path.startswith("/health"):
+            if "text/html" in self.headers.get("Accept", ""):
+                return self.health_page()
             return self.json({"ok": True})
         if self.path == "/status" or self.path.startswith("/status?"):
             return self.status_page()
