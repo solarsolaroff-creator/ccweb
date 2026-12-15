@@ -637,7 +637,7 @@ KEYLESS = [
         "name": "ccweb engine",
         "endpoint": "https://text.pollinations.ai/openai",
         "key": "",
-        "models": ["openai-fast"],
+        "models": ["openai-fast", "openai", "mistral"],
         "keyless": True,
     },
 ]
@@ -814,8 +814,8 @@ def _shrink_messages(messages, limit_chars=12000):
     return sys + kept
 
 
-def request_model(p, messages):
-    model = p.get("model") or p["models"][0]
+def request_model(p, messages, model_override=None):
+    model = model_override or p.get("model") or (p.get("models") or ["openai-fast"])[0]
     full_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
     payload = {
         "model": model,
@@ -913,6 +913,10 @@ def proxy_chat(payload):
     # "auto"/"ccweb" — пусть выберет цепочка
     model_override = None if want_model in ("", "auto", "ccweb", "default") else want_model
 
+    def _is_invalid_model(code, body):
+        b = (body or "").lower()
+        return code == 400 and ("invalid model" in b or "model not found" in b or "unknown model" in b or "no such model" in b)
+
     problems = []
     now = time.time()
     for p in provider_chain():
@@ -920,23 +924,43 @@ def proxy_chat(payload):
         if until > now:
             problems.append(f"{p['name']}: лимит, ещё {human_eta(until - now)}")
             continue
-        for _attempt in range(3):
-            try:
-                return request_proxy(p, payload, model_override=model_override)
-            except urllib.error.HTTPError as e:
-                body = e.read().decode(errors="replace")[:600]
-                wait = wait_seconds(e, body)
-                if wait and wait <= 90:
-                    time.sleep(wait + 1)
-                    continue
-                if wait:
-                    LIMITS[p["id"]] = time.time() + wait
-                    problems.append(f"{p['name']}: лимит, ещё {human_eta(wait)}")
-                else:
-                    problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
-                break
-            except Exception as e:
-                problems.append(f"{p['name']}: {type(e).__name__} — {e}")
+        models = [model_override] if model_override else []
+        if not models:
+            base_model = p.get("model") or (p.get("models") or ["openai-fast"])[0]
+            models.append(base_model)
+            for m in (p.get("models") or []):
+                if m not in models:
+                    models.append(m)
+        provider_failed = False
+        for mi, model in enumerate(models):
+            invalid_model = False
+            for _attempt in range(3):
+                try:
+                    return request_proxy(p, payload, model_override=model)
+                except urllib.error.HTTPError as e:
+                    body = e.read().decode(errors="replace")[:600]
+                    if _is_invalid_model(e.code, body) and mi + 1 < len(models):
+                        problems.append(f"{p['name']}: модель {model} недоступна, пробую {models[mi+1]}")
+                        invalid_model = True
+                        break
+                    wait = wait_seconds(e, body)
+                    if wait and wait <= 90:
+                        time.sleep(wait + 1)
+                        continue
+                    if wait:
+                        LIMITS[p["id"]] = time.time() + wait
+                        problems.append(f"{p['name']}: лимит, ещё {human_eta(wait)}")
+                    else:
+                        problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
+                    provider_failed = True
+                    break
+                except Exception as e:
+                    problems.append(f"{p['name']}: {type(e).__name__} — {e}")
+                    provider_failed = True
+                    break
+            if invalid_model:
+                continue
+            if provider_failed:
                 break
     raise RuntimeError("не удалось получить ответ ни от одного провайдера:\n" + "\n".join(problems))
 
@@ -945,6 +969,10 @@ def call_model(messages, emit=None):
     if MOCK:
         return mock_model(messages)
 
+    def _is_invalid_model(code, body):
+        b = (body or "").lower()
+        return code == 400 and ("invalid model" in b or "model not found" in b or "unknown model" in b or "no such model" in b)
+
     problems = []
     now = time.time()
     for p in provider_chain():
@@ -952,26 +980,46 @@ def call_model(messages, emit=None):
         if until > now:
             problems.append(f"{p['name']}: лимит, ещё {human_eta(until - now)}")
             continue
-        for _attempt in range(3):
-            try:
-                return request_model(p, messages)
-            except urllib.error.HTTPError as e:
-                body = e.read().decode(errors="replace")[:600]
-                wait = wait_seconds(e, body)
-                if wait and wait <= 90:
-                    if emit:
-                        emit({"type": "status", "text": f"{p['name']}: лимит, жду {human_eta(wait)}"})
-                    time.sleep(wait + 1)
-                    continue
-                if wait:
-                    LIMITS[p["id"]] = time.time() + wait
-                    problems.append(f"{p['name']}: лимит, ещё {human_eta(wait)}")
-                else:
-                    problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
+        models = []
+        base_model = p.get("model") or (p.get("models") or ["openai-fast"])[0]
+        models.append(base_model)
+        for m in (p.get("models") or []):
+            if m not in models:
+                models.append(m)
+        provider_failed = False
+        for mi, model in enumerate(models):
+            invalid_model = False
+            for _attempt in range(3):
+                try:
+                    return request_model(p, messages, model_override=model)
+                except urllib.error.HTTPError as e:
+                    body = e.read().decode(errors="replace")[:600]
+                    if _is_invalid_model(e.code, body) and mi + 1 < len(models):
+                        problems.append(f"{p['name']}: модель {model} недоступна, пробую {models[mi+1]}")
+                        invalid_model = True
+                        break
+                    wait = wait_seconds(e, body)
+                    if wait and wait <= 90:
+                        if emit:
+                            emit({"type": "status", "text": f"{p['name']}: лимит, жду {human_eta(wait)}"})
+                        time.sleep(wait + 1)
+                        continue
+                    if wait:
+                        LIMITS[p["id"]] = time.time() + wait
+                        problems.append(f"{p['name']}: лимит, ещё {human_eta(wait)}")
+                    else:
+                        problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
+                    provider_failed = True
+                    break
+                except Exception as e:
+                    problems.append(f"{p['name']}: {type(e).__name__} — {e}")
+                    provider_failed = True
+                    break
+            if invalid_model:
+                continue
+            if provider_failed:
                 break
-            except Exception as e:
-                problems.append(f"{p['name']}: {type(e).__name__} — {e}")
-                break
+        # if we exhausted models without returning, move to next provider
     raise RuntimeError("не удалось получить ответ ни от одного провайдера:\n" + "\n".join(problems))
 
 
