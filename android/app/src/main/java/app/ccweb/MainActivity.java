@@ -31,6 +31,7 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "ccapp";
     private static final String KEY_URL = "server_url";
+    private static final String DEFAULT_URL = "https://ccweb-production-a936ebd0.up.railway.app";
 
     private WebView web;
     private ProgressBar bar;
@@ -84,7 +85,9 @@ public class MainActivity extends Activity {
 
         String saved = prefs.getString(KEY_URL, "");
         if (saved.isEmpty()) {
-            askUrl();
+            // сразу открываем развёрнутый ccweb, адрес можно сменить долгим нажатием Назад
+            prefs.edit().putString(KEY_URL, DEFAULT_URL).apply();
+            load(DEFAULT_URL);
         } else {
             load(saved);
         }
@@ -102,7 +105,7 @@ public class MainActivity extends Activity {
         box.setPadding(pad, pad, pad, 0);
 
         TextView hint = new TextView(this);
-        hint.setText("Адрес ccweb, например:\nhttps://мой-проект.up.railway.app");
+        hint.setText("Адрес ccweb (можно сменить позже долгим нажатием Назад):");
         hint.setTextSize(14);
         hint.setPadding(0, 0, 0, pad / 2);
         box.addView(hint);
@@ -111,7 +114,7 @@ public class MainActivity extends Activity {
         input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
         input.setHint("https://…");
-        String saved = prefs.getString(KEY_URL, "");
+        String saved = prefs.getString(KEY_URL, DEFAULT_URL);
         if (!saved.isEmpty()) input.setText(saved);
         box.addView(input);
 

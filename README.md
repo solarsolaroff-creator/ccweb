@@ -116,3 +116,18 @@ railway.json    настройки Railway
 
 Сессии лежат в `~/.ccweb/sessions/`, настройки — в `~/.ccweb/config.json`
 (на хостинге — в `CCWEB_STORE`).
+
+## Версия для ПК (desktop)
+
+В репозитории есть десктоп-обёртка на Electron (`pc/`) — отдельное окно с ccweb.
+
+- Локально: `cd pc && npm install && npm start`
+- Сборка установщиков: GitHub Actions workflow **PC build** (`.github/workflows/pc.yml`) собирает Windows/Linux/mac артефакты.
+- Адрес сервера можно сменить в меню `ccweb → Сменить адрес сервера`.
+
+Для быстрого локального запуска без Electron: `start-pc.sh` (Linux/mac) или `start-pc.bat` (Windows).
+
+## Android
+
+В `android/` лежит WebView-обёртка (ccapp). APK собирается GitHub Actions workflow **Android APK**.
+По умолчанию открывает развёрнутый ccweb; адрес сервера можно сменить долгим нажатием кнопки «Назад».

@@ -1,11 +1,6 @@
-__pycache__/
+node_modules/
+pc/node_modules/
+pc/dist/
+.DS_Store
 *.pyc
-*.db
-*.log
-.ccweb/
-.gradle/
-android/build/
-android/app/build/
-android/.gradle/
-local.properties
-out/
+__pycache__/
