@@ -639,10 +639,51 @@ KEYLESS = [
         "name": "ccweb engine",
         "endpoint": "https://text.pollinations.ai/openai",
         "key": "",
-        "models": ["openai-fast", "openai", "mistral"],
+        "models": ["openai-fast"],
         "keyless": True,
     },
 ]
+
+
+_POLLINATIONS_MODELS_CACHE = {"at": 0, "models": []}
+
+
+def pollinations_models():
+    now = time.time()
+    if _POLLINATIONS_MODELS_CACHE["models"] and now - _POLLINATIONS_MODELS_CACHE["at"] < 300:
+        return list(_POLLINATIONS_MODELS_CACHE["models"])
+    try:
+        req = urllib.request.Request(
+            "https://text.pollinations.ai/models",
+            headers={"User-Agent": "ccweb/1.0", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+        models = []
+        for item in data if isinstance(data, list) else []:
+            name = item.get("name") if isinstance(item, dict) else None
+            if not name:
+                continue
+            # предпочитаем бесплатные/анонимные текстовые модели
+            tier = (item.get("tier") or "").lower()
+            if tier and tier not in ("anonymous", "free", "seed"):
+                continue
+            inp = item.get("input_modalities") or ["text"]
+            if "text" not in inp:
+                continue
+            models.append(name)
+        if not models:
+            # если фильтр слишком строгий, возьмём любые текстовые
+            for item in data if isinstance(data, list) else []:
+                name = item.get("name") if isinstance(item, dict) else None
+                if name:
+                    models.append(name)
+        if models:
+            _POLLINATIONS_MODELS_CACHE["at"] = now
+            _POLLINATIONS_MODELS_CACHE["models"] = models
+        return models or ["openai-fast"]
+    except Exception:
+        return list(_POLLINATIONS_MODELS_CACHE["models"]) or ["openai-fast"]
 
 
 def discover():
@@ -930,8 +971,11 @@ def proxy_chat(payload):
         if not models:
             base_model = p.get("model") or (p.get("models") or ["openai-fast"])[0]
             models.append(base_model)
-            for m in (p.get("models") or []):
-                if m not in models:
+            extra = list(p.get("models") or [])
+            if p.get("id") == "ccweb-engine" or "text.pollinations.ai" in (p.get("endpoint") or ""):
+                extra = pollinations_models() + extra
+            for m in extra:
+                if m and m not in models:
                     models.append(m)
         provider_failed = False
         for mi, model in enumerate(models):
@@ -941,9 +985,16 @@ def proxy_chat(payload):
                     return request_proxy(p, payload, model_override=model)
                 except urllib.error.HTTPError as e:
                     body = e.read().decode(errors="replace")[:600]
-                    if _is_invalid_model(e.code, body) and mi + 1 < len(models):
-                        problems.append(f"{p['name']}: модель {model} недоступна, пробую {models[mi+1]}")
-                        invalid_model = True
+                    if _is_invalid_model(e.code, body):
+                        if mi + 1 < len(models):
+                            problems.append(f"{p['name']}: модель {model} недоступна, пробую {models[mi+1]}")
+                            invalid_model = True
+                            break
+                        if _attempt < 2:
+                            time.sleep(2)
+                            continue
+                        problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
+                        provider_failed = True
                         break
                     wait = wait_seconds(e, body)
                     if wait and wait <= 90:
@@ -985,8 +1036,12 @@ def call_model(messages, emit=None):
         models = []
         base_model = p.get("model") or (p.get("models") or ["openai-fast"])[0]
         models.append(base_model)
-        for m in (p.get("models") or []):
-            if m not in models:
+        extra = list(p.get("models") or [])
+        # для встроенного pollinations движка подтягиваем актуальные модели
+        if p.get("id") == "ccweb-engine" or "text.pollinations.ai" in (p.get("endpoint") or ""):
+            extra = pollinations_models() + extra
+        for m in extra:
+            if m and m not in models:
                 models.append(m)
         provider_failed = False
         for mi, model in enumerate(models):
@@ -996,9 +1051,16 @@ def call_model(messages, emit=None):
                     return request_model(p, messages, model_override=model)
                 except urllib.error.HTTPError as e:
                     body = e.read().decode(errors="replace")[:600]
-                    if _is_invalid_model(e.code, body) and mi + 1 < len(models):
-                        problems.append(f"{p['name']}: модель {model} недоступна, пробую {models[mi+1]}")
-                        invalid_model = True
+                    if _is_invalid_model(e.code, body):
+                        if mi + 1 < len(models):
+                            problems.append(f"{p['name']}: модель {model} недоступна, пробую {models[mi+1]}")
+                            invalid_model = True
+                            break
+                        if _attempt < 2:
+                            time.sleep(2)
+                            continue
+                        problems.append(f"{p['name']}: API {e.code} — {short_error(body)}")
+                        provider_failed = True
                         break
                     wait = wait_seconds(e, body)
                     if wait and wait <= 90:
