@@ -144,6 +144,46 @@ def publish_failure_issue(title, body):
         log(f"не удалось записать отчёт в issue: {type(e).__name__}: {str(e)[:200]}")
 
 
+def resolve_failure_issue(success_text):
+    """Закрывает открытый issue об ошибке после успешного запуска."""
+    token = os.environ.get("_AUTOUPDATE_GH_TOKEN") or ""
+    repo = os.environ.get("GITHUB_REPOSITORY") or ""
+    if not token or not repo or os.environ.get("AUTOUPDATE_DRY_RUN") == "1":
+        return
+    api = f"https://api.github.com/repos/{repo}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "ccweb-autoupdate",
+    }
+    try:
+        req = urllib.request.Request(api + "/issues?state=open&per_page=50", headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            issues = json.loads(r.read().decode())
+        for it in issues:
+            if it.get("pull_request"):
+                continue
+            if str(it.get("title", "")).startswith("[autoupdate]"):
+                body = redact(success_text)[:4000]
+                req = urllib.request.Request(
+                    f"{api}/issues/{it['number']}/comments",
+                    data=json.dumps({"body": body}).encode(),
+                    headers=headers,
+                )
+                urllib.request.urlopen(req, timeout=20).read()
+                req = urllib.request.Request(
+                    f"{api}/issues/{it['number']}",
+                    data=json.dumps({"state": "closed"}).encode(),
+                    headers=headers,
+                    method="PATCH",
+                )
+                urllib.request.urlopen(req, timeout=20).read()
+                log(f"issue #{it['number']} автообновления закрыт как решённый")
+    except Exception as e:
+        log(f"не удалось закрыть issue автообновления: {type(e).__name__}: {str(e)[:200]}")
+
+
 # ─────────────────────────── пути и секреты ───────────────────────────
 
 def is_secret_path(path):
@@ -261,14 +301,33 @@ def build_prompt(trigger, log_lines, diff, agent_instruction):
 
 # ─────────────────────────── окружение агента ───────────────────────────
 
+def model_env():
+    """Параметры модели для локального сервера ccweb.
+
+    Приоритет: секреты репозитория (CCWEB_API_BASE/CCWEB_API_KEY/CCWEB_MODEL).
+    Если ключа и адреса нет — локальная модель раннера (Ollama), чтобы
+    автообновление работало без внешних ключей и бесплатных API.
+    """
+    env = {}
+    for k in ("CCWEB_API_BASE", "CCWEB_API_KEY", "CCWEB_MODEL", "CCWEB_PROVIDER", "CCWEB_MOCK"):
+        v = (os.environ.get(k) or "").strip()
+        if v:
+            env[k] = v
+    if not env.get("CCWEB_API_KEY") and not env.get("CCWEB_API_BASE"):
+        env["CCWEB_API_BASE"] = (os.environ.get("AUTOUPDATE_LOCAL_API_BASE") or "http://127.0.0.1:11434/v1").rstrip("/")
+        env["CCWEB_API_KEY"] = "ollama-local"
+        env["CCWEB_MODEL"] = (os.environ.get("AUTOUPDATE_LOCAL_MODEL") or "qwen2.5-coder:7b").strip()
+    return env
+
+
 def agent_env():
     allowed = [
         "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONIOENCODING",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
         "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
-        "CCWEB_API_BASE", "CCWEB_API_KEY", "CCWEB_MODEL", "CCWEB_PROVIDER", "CCWEB_MOCK",
     ]
     env = {k: os.environ[k] for k in allowed if os.environ.get(k)}
+    env.update(model_env())
     env["PYTHONUNBUFFERED"] = "1"
     return env
 
@@ -291,7 +350,7 @@ def start_server(store_dir):
         "CCWEB_WORKDIR": str(ROOT),
         "CCWEB_STORE": str(store_dir),
         "CCWEB_TOKEN": token,
-        "CCWEB_MAX_STEPS": os.environ.get("CCWEB_MAX_STEPS", "24"),
+        "CCWEB_MAX_STEPS": os.environ.get("CCWEB_MAX_STEPS", "12"),
         "CCWEB_SANDBOX": "0",
     })
     log_path = Path(store_dir) / "server.log"
@@ -578,6 +637,11 @@ def main():
 
         prompt = build_prompt(trigger, log_lines, diff, instruction)
         store = tempfile.mkdtemp(prefix="ccweb-autoupdate-store-")
+        me = model_env()
+        src = me.get("CCWEB_API_BASE") or "ccweb"
+        log(f"модель: {me.get('CCWEB_MODEL') or 'auto'} @ {src}")
+        if me.get("CCWEB_API_BASE") == "http://127.0.0.1:11434/v1":
+            log("внешний ключ модели не задан — используется локальная модель раннера")
         proc, base_url, agent_token, logf, log_path = start_server(store)
         REDACT.append(agent_token)
         log("ccweb-агент запущен, передаю задачу...")
@@ -590,6 +654,7 @@ def main():
         if not files:
             log("полезных изменений нет — коммит и пуш не требуются")
             write_report("ok", "ccweb autoupdate: изменений не требуется", redact(summary)[:1500])
+            resolve_failure_issue("Запуск автообновления прошёл успешно: полезных изменений не потребовалось, ошибка устранена.")
             return 0
 
         validate_changes(files, status)
@@ -629,6 +694,9 @@ def main():
             "ok",
             "ccweb autoupdate: обновление опубликовано",
             f"Ветка: `{branch}`\nКоммит: `{commit_sha[:8]}`\nСообщение: {msg}\nИзменено файлов: {len(files)}",
+        )
+        resolve_failure_issue(
+            f"Запуск автообновления прошёл успешно: ветка `{branch}`, коммит `{commit_sha[:8]}` ({msg})."
         )
         return 0
 

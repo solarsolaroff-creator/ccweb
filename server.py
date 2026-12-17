@@ -510,12 +510,20 @@ def truncate(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
     return text[:limit] + f"\n... обрезано, всего {len(text)} символов"
 
 
+def tool_env():
+    """Окружение для команд агента без ключей/токенов самого ccweb."""
+    env = dict(os.environ)
+    for k in ("CCWEB_API_KEY", "CCWEB_TOKEN"):
+        env.pop(k, None)
+    return env
+
+
 def tool_bash(args, on_event):
     cmd = args.get("command", "")
     on_event({"type": "log", "text": f"$ {cmd}"})
     try:
         proc = subprocess.run(
-            cmd, shell=True, cwd=str(WORKDIR), capture_output=True, text=True, timeout=BASH_TIMEOUT
+            cmd, shell=True, cwd=str(WORKDIR), capture_output=True, text=True, timeout=BASH_TIMEOUT, env=tool_env()
         )
         out = proc.stdout or ""
         err = proc.stderr or ""
@@ -646,7 +654,7 @@ KEYLESS = [
         "name": "ccweb engine",
         "endpoint": "https://text.pollinations.ai/openai",
         "key": "",
-        "models": ["openai-fast"],
+        "models": ["openai", "openai-fast"],
         "keyless": True,
     },
 ]
@@ -666,31 +674,42 @@ def pollinations_models():
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode())
+        items = data if isinstance(data, list) else []
         models = []
-        for item in data if isinstance(data, list) else []:
-            name = item.get("name") if isinstance(item, dict) else None
-            if not name:
+        # предпочитаем рабочие алиасы (openai/openai-fast), затем остальные
+        for item in items:
+            if not isinstance(item, dict):
                 continue
-            # предпочитаем бесплатные/анонимные текстовые модели
             tier = (item.get("tier") or "").lower()
             if tier and tier not in ("anonymous", "free", "seed"):
                 continue
             inp = item.get("input_modalities") or ["text"]
             if "text" not in inp:
                 continue
-            models.append(name)
+            aliases = [a for a in (item.get("aliases") or []) if isinstance(a, str)]
+            name = item.get("name")
+            # "openai" — самый совместимый алиас, каноническое имя — запасной вариант
+            for a in ("openai", "openai-fast"):
+                if a in aliases or a == name:
+                    if a not in models:
+                        models.append(a)
+            for a in aliases:
+                if a not in models and a not in ("gpt-oss",):
+                    models.append(a)
+            if isinstance(name, str) and name not in models:
+                models.append(name)
         if not models:
             # если фильтр слишком строгий, возьмём любые текстовые
-            for item in data if isinstance(data, list) else []:
+            for item in items:
                 name = item.get("name") if isinstance(item, dict) else None
-                if name:
+                if name and name not in models:
                     models.append(name)
         if models:
             _POLLINATIONS_MODELS_CACHE["at"] = now
             _POLLINATIONS_MODELS_CACHE["models"] = models
-        return models or ["openai-fast"]
+        return models or ["openai", "openai-fast"]
     except Exception:
-        return list(_POLLINATIONS_MODELS_CACHE["models"]) or ["openai-fast"]
+        return list(_POLLINATIONS_MODELS_CACHE["models"]) or ["openai", "openai-fast"]
 
 
 def discover():
@@ -865,7 +884,7 @@ def _shrink_messages(messages, limit_chars=12000):
 
 
 def request_model(p, messages, model_override=None):
-    model = model_override or p.get("model") or (p.get("models") or ["openai-fast"])[0]
+    model = model_override or p.get("model") or (p.get("models") or ["openai", "openai-fast"])[0]
     full_messages = [{"role": "system", "content": system_prompt()}] + messages
     payload = {
         "model": model,
@@ -976,7 +995,7 @@ def proxy_chat(payload):
             continue
         models = [model_override] if model_override else []
         if not models:
-            base_model = p.get("model") or (p.get("models") or ["openai-fast"])[0]
+            base_model = p.get("model") or (p.get("models") or ["openai", "openai-fast"])[0]
             models.append(base_model)
             extra = list(p.get("models") or [])
             if p.get("id") == "ccweb-engine" or "text.pollinations.ai" in (p.get("endpoint") or ""):
@@ -1041,7 +1060,7 @@ def call_model(messages, emit=None):
             problems.append(f"{p['name']}: лимит, ещё {human_eta(until - now)}")
             continue
         models = []
-        base_model = p.get("model") or (p.get("models") or ["openai-fast"])[0]
+        base_model = p.get("model") or (p.get("models") or ["openai", "openai-fast"])[0]
         models.append(base_model)
         extra = list(p.get("models") or [])
         # для встроенного pollinations движка подтягиваем актуальные модели

@@ -23,7 +23,14 @@ concurrency:
 jobs:
   autoupdate:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
+    env:
+      # если секреты репозитория не заданы — workflow поднимает локальную
+      # модель Ollama в раннере (без внешних ключей и бесплатных API)
+      CCWEB_API_BASE: ${{ secrets.CCWEB_API_BASE }}
+      CCWEB_API_KEY: ${{ secrets.CCWEB_API_KEY }}
+      CCWEB_MODEL: ${{ secrets.CCWEB_MODEL }}
+      AUTOUPDATE_LOCAL_MODEL: qwen2.5-coder:7b
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,6 +53,20 @@ jobs:
           git config user.name "ccweb-autoupdate"
           git config user.email "ccweb-autoupdate@users.noreply.github.com"
 
+      - name: Start local fallback model (Ollama)
+        if: env.CCWEB_API_KEY == '' && env.CCWEB_API_BASE == ''
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then
+            nohup ollama serve > /tmp/ollama.log 2>&1 &
+          fi
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+            sleep 1
+          done
+          ollama pull "$AUTOUPDATE_LOCAL_MODEL"
+          echo "локальная модель готова: $AUTOUPDATE_LOCAL_MODEL"
+
       - name: Run autoupdate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -53,10 +74,17 @@ jobs:
           AUTOUPDATE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
           AUTOUPDATE_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
           AUTOUPDATE_INSTRUCTION: ${{ inputs.instruction || '' }}
-          CCWEB_API_BASE: ${{ secrets.CCWEB_API_BASE || '' }}
-          CCWEB_API_KEY: ${{ secrets.CCWEB_API_KEY || '' }}
-          CCWEB_MODEL: ${{ secrets.CCWEB_MODEL || '' }}
-        run: python3 tools/autoupdate.py
+        run: |
+          if [ -z "$CCWEB_API_KEY" ] && [ -z "$CCWEB_API_BASE" ]; then
+            if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then
+              nohup ollama serve > /tmp/ollama.log 2>&1 &
+              for i in $(seq 1 60); do
+                if curl -sf http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+                sleep 1
+              done
+            fi
+          fi
+          python3 tools/autoupdate.py
 
       - name: Upload report
         if: always()
@@ -64,4 +92,11 @@ jobs:
         with:
           name: autoupdate-report
           path: ${{ runner.temp }}/autoupdate-report.md
+          if-no-files-found: ignore
+      - name: Upload Ollama log on failure
+        if: failure() && env.CCWEB_API_KEY == '' && env.CCWEB_API_BASE == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-log
+          path: /tmp/ollama.log
           if-no-files-found: ignore
