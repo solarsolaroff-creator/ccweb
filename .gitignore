@@ -4,3 +4,8 @@ pc/dist/
 .DS_Store
 *.pyc
 __pycache__/
+.auto-update/
+.env
+.env.*
+*.pem
+*.key
