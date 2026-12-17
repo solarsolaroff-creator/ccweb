@@ -1,0 +1,67 @@
+name: Auto update repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      instruction:
+        description: "Доп. инструкция для агента (необязательно)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "23 4 * * *"
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: autoupdate
+  cancel-in-progress: false
+
+jobs:
+  autoupdate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Configure git
+        run: |
+          git config user.name "ccweb-autoupdate"
+          git config user.email "ccweb-autoupdate@users.noreply.github.com"
+
+      - name: Run autoupdate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTOUPDATE_BRANCH: ${{ vars.CCWEB_AUTO_BRANCH || 'autoupdate' }}
+          AUTOUPDATE_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
+          AUTOUPDATE_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+          AUTOUPDATE_INSTRUCTION: ${{ inputs.instruction || '' }}
+          CCWEB_API_BASE: ${{ secrets.CCWEB_API_BASE || '' }}
+          CCWEB_API_KEY: ${{ secrets.CCWEB_API_KEY || '' }}
+          CCWEB_MODEL: ${{ secrets.CCWEB_MODEL || '' }}
+        run: python3 tools/autoupdate.py
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoupdate-report
+          path: ${{ runner.temp }}/autoupdate-report.md
+          if-no-files-found: ignore
