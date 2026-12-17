@@ -31,6 +31,8 @@ pet.onclick = () => Pet.flash("celebrate");
 // ─────────── mini markdown ───────────
 
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const escapeHtml = (s) =>
+  String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 function md(src) {
   const blocks = [];
@@ -294,6 +296,7 @@ async function openSettings() {
   $("scrim").classList.remove("hidden");
   loadFound();
   loadKeys();
+  loadSkills();
 }
 
 async function loadFound() {
@@ -407,6 +410,72 @@ async function createKey() {
   }
 }
 
+// ─────────── скиллы (.skill) ───────────
+
+async function loadSkills() {
+  const box = $("skill-list");
+  if (!box) return;
+  try {
+    const data = await (await fetch("/api/skills")).json();
+    const skills = data.skills || [];
+    if (!skills.length) {
+      box.innerHTML = '<span class="hint">Скиллов пока нет.</span>';
+      return;
+    }
+    box.innerHTML = skills.map((s) => `
+      <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:14px;background:var(--surface-container-high,#2b2930)">
+        <div style="min-width:0">
+          <div style="font:500 0.9rem/1.3 system-ui">${escapeHtml(s.name || s.id)}</div>
+          <div class="hint" style="margin:2px 0 0">${escapeHtml(s.description || "без описания")} · файлов: ${s.files || 0}</div>
+        </div>
+        <button class="btn-text" data-skill-del="${escapeHtml(s.id)}" style="padding:8px 10px">Удалить</button>
+      </div>`).join("");
+    box.querySelectorAll("[data-skill-del]").forEach((b) => {
+      b.onclick = async () => {
+        await fetch("/api/skills/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: b.dataset.skillDel }),
+        });
+        loadSkills();
+      };
+    });
+  } catch (e) {
+    box.innerHTML = '<span class="hint">Не удалось загрузить скиллы.</span>';
+  }
+}
+
+async function installSkill() {
+  const inp = $("skill-file");
+  const out = $("skill-new");
+  if (!inp || !out) return;
+  const file = inp.files && inp.files[0];
+  if (!file) {
+    out.style.display = "block";
+    out.textContent = "Выбери файл .skill";
+    return;
+  }
+  out.style.display = "block";
+  out.textContent = "Устанавливаю…";
+  try {
+    const r = await fetch("/api/skills/install?name=" + encodeURIComponent(file.name), {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const data = await r.json();
+    if (data.ok && data.skill) {
+      out.textContent = "Установлен скилл: " + (data.skill.name || data.skill.id);
+      inp.value = "";
+      loadSkills();
+    } else {
+      out.textContent = "Ошибка: " + (data.error || "не удалось установить");
+    }
+  } catch (e) {
+    out.textContent = "Ошибка: " + e.message;
+  }
+}
+
 // ─────────── события ───────────
 
 btnSend.onclick = send;
@@ -418,6 +487,8 @@ $("scrim").onclick = closeSettings;
 $("btn-save").onclick = saveSettings;
 const btnKeyCreate = $("btn-key-create");
 if (btnKeyCreate) btnKeyCreate.onclick = createKey;
+const btnSkillUpload = $("btn-skill-upload");
+if (btnSkillUpload) btnSkillUpload.onclick = installSkill;
 
 document.querySelectorAll("#suggestions .chip").forEach((b) => {
   b.onclick = () => {

@@ -18,8 +18,10 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -27,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -50,6 +53,8 @@ APP_HOME = _app_home()
 STORE = Path(os.environ.get("CCWEB_STORE", APP_HOME / ".ccweb"))
 SESSIONS = STORE / "sessions"
 SESSIONS.mkdir(parents=True, exist_ok=True)
+SKILLS_DIR = STORE / "skills"
+SKILLS_DIR.mkdir(parents=True, exist_ok=True)
 
 CONFIG_FILE = STORE / "config.json"
 
@@ -493,7 +498,9 @@ SANDBOX = os.environ.get("CCWEB_SANDBOX", "0") == "1"  # 1 = ограничит�
 def safe_path(raw: str) -> Path:
     p = (WORKDIR / raw).resolve() if not os.path.isabs(raw) else Path(raw).resolve()
     if SANDBOX and WORKDIR not in p.parents and p != WORKDIR:
-        raise ValueError(f"путь вне папки проекта: {raw}")
+        skills_root = SKILLS_DIR.resolve()
+        if not (p == skills_root or skills_root in p.parents):
+            raise ValueError(f"путь вне папки проекта: {raw}")
     return p
 
 
@@ -859,7 +866,7 @@ def _shrink_messages(messages, limit_chars=12000):
 
 def request_model(p, messages, model_override=None):
     model = model_override or p.get("model") or (p.get("models") or ["openai-fast"])[0]
-    full_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+    full_messages = [{"role": "system", "content": system_prompt()}] + messages
     payload = {
         "model": model,
         "messages": full_messages,
@@ -1141,6 +1148,218 @@ def get_session(sid):
         return SESSIONS_CACHE[sid]
 
 
+# ─────────────────────────── скиллы (.skill) ───────────────────────────
+
+MAX_SKILL_UPLOAD = 20 * 1024 * 1024
+MAX_SKILL_EXTRACT = 50 * 1024 * 1024
+MAX_SKILL_FILES = 1000
+_SKILL_SLUG_RE = re.compile(r"[^\w.-]+", re.UNICODE)
+
+
+def _skill_md(folder: Path):
+    for name in ("SKILL.md", "skill.md", "Skill.md"):
+        p = folder / name
+        if p.is_file():
+            return p
+    return None
+
+
+def _parse_frontmatter(text: str):
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.splitlines()
+    meta = {}
+    if lines and lines[0].strip() == "---":
+        end = None
+        for i in range(1, min(len(lines), 300)):
+            if lines[i].strip() == "---":
+                end = i
+                break
+        if end is not None:
+            for line in lines[1:end]:
+                if ":" in line and not line.startswith((" ", "\t")):
+                    k, v = line.split(":", 1)
+                    k = k.strip().lower()
+                    v = v.strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1]
+                    meta[k] = v
+    return meta
+
+
+def _skill_info(folder: Path):
+    md = _skill_md(folder)
+    if not md:
+        return None
+    try:
+        text = md.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    meta = _parse_frontmatter(text)
+    files = 0
+    for _p in folder.rglob("*"):
+        if _p.is_file():
+            files += 1
+    return {
+        "id": folder.name,
+        "name": (meta.get("name") or folder.name).strip() or folder.name,
+        "description": (meta.get("description") or "").strip(),
+        "files": files,
+    }
+
+
+def list_skills():
+    out = []
+    try:
+        dirs = sorted(SKILLS_DIR.iterdir(), key=lambda p: p.name.lower())
+    except Exception:
+        return out
+    for d in dirs:
+        if d.is_dir() and not d.name.startswith("ccweb-skill-"):
+            info = _skill_info(d)
+            if info:
+                out.append(info)
+    return out
+
+
+def _skill_slug(raw: str) -> str:
+    s = (raw or "skill").strip()
+    if s.lower().endswith(".skill"):
+        s = s[:-6]
+    s = _SKILL_SLUG_RE.sub("-", s).strip(".-").lower()
+    return s[:64] or ("skill-" + uuid.uuid4().hex[:8])
+
+
+def _extract_skill_zip(data: bytes, dest: Path):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        infos = z.infolist()
+        files = []
+        for info in infos:
+            if info.is_dir():
+                continue
+            name = (info.filename or "").replace("\\", "/")
+            if not name or name.startswith("/") or any(seg == ".." for seg in name.split("/")):
+                raise ValueError("небезопасный путь внутри архива")
+            # пропускаем симлинки
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                continue
+            files.append((info, name))
+
+        # ищем SKILL.md (в корне или внутри одной папки)
+        root = None
+        candidates = []
+        for info, name in files:
+            low = name.lower()
+            if low == "skill.md" or low.endswith("/skill.md"):
+                candidates.append(name[: len(name) - len("skill.md")])
+        if not candidates:
+            raise ValueError("в архиве нет SKILL.md")
+        candidates.sort(key=len)
+        root = candidates[0]
+
+        chosen = []
+        total = 0
+        for info, name in files:
+            if root and not name.startswith(root):
+                continue
+            rel = name[len(root):] if root else name
+            rel = rel.lstrip("/")
+            if not rel:
+                continue
+            parts = rel.split("/")
+            if any(p in ("", ".", "..") for p in parts):
+                continue
+            total += max(0, int(info.file_size or 0))
+            if total > MAX_SKILL_EXTRACT:
+                raise ValueError("архив слишком большой после распаковки")
+            if len(chosen) >= MAX_SKILL_FILES:
+                raise ValueError("слишком много файлов в архиве")
+            chosen.append((info, rel))
+
+        if not any(rel.lower() == "skill.md" for _info, rel in chosen):
+            raise ValueError("в архиве нет SKILL.md")
+
+        dest_resolved = dest.resolve()
+        for info, rel in chosen:
+            target = (dest / rel).resolve()
+            if dest_resolved not in target.parents:
+                raise ValueError("небезопасный путь внутри архива")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+        # приводим имя к SKILL.md
+        md = _skill_md(dest)
+        if md and md.name != "SKILL.md":
+            md.rename(dest / "SKILL.md")
+
+
+def install_skill(data: bytes, filename: str = "skill.skill"):
+    if not data:
+        raise ValueError("пустой файл")
+    if len(data) > MAX_SKILL_UPLOAD:
+        raise ValueError("файл слишком большой (максимум 20 МБ)")
+    tmp = Path(tempfile.mkdtemp(prefix="ccweb-skill-", dir=str(STORE)))
+    try:
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            _extract_skill_zip(data, tmp)
+        else:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("файл не похож на .skill (нужен zip с SKILL.md или markdown)")
+            (tmp / "SKILL.md").write_text(text, encoding="utf-8")
+        md = _skill_md(tmp)
+        if not md:
+            raise ValueError("нет SKILL.md")
+        meta = _parse_frontmatter(md.read_text(encoding="utf-8", errors="replace"))
+        base = (filename or "").replace("\\", "/").split("/")[-1]
+        if base.lower().endswith(".skill"):
+            base = base[:-6]
+        raw_name = meta.get("name") or base or "skill"
+        slug = _skill_slug(raw_name)
+        target = SKILLS_DIR / slug
+        if target.exists():
+            shutil.rmtree(target)
+        tmp.rename(target)
+        info = _skill_info(target)
+        if not info:
+            raise ValueError("не удалось установить скилл")
+        return info
+    except Exception:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def delete_skill(skill_id: str) -> bool:
+    sid = (skill_id or "").strip()
+    if not sid or sid in (".", "..") or "/" in sid or "\\" in sid or sid.startswith("ccweb-skill-"):
+        return False
+    target = (SKILLS_DIR / sid).resolve()
+    if target.parent != SKILLS_DIR.resolve() or not target.is_dir():
+        return False
+    shutil.rmtree(target, ignore_errors=True)
+    return True
+
+
+def system_prompt():
+    base = SYSTEM_PROMPT
+    skills = list_skills()
+    if not skills:
+        return base
+    lines = [
+        "",
+        "",
+        "Установленные скиллы — это инструкции/навыки пользователя. Если задача подходит под скилл, сначала прочитай его SKILL.md через read и следуй инструкциям из него:",
+    ]
+    for s in skills:
+        md = SKILLS_DIR / s["id"] / "SKILL.md"
+        desc = s.get("description") or "(без описания)"
+        lines.append(f"- {s['name']}: {desc} — файл: {md}")
+    return base + "\n".join(lines)
+
+
 # ─────────────────────────── цикл агента ───────────────────────────
 
 
@@ -1365,6 +1584,8 @@ class Handler(BaseHTTPRequestHandler):
                     "active": s["id"] == ACTIVE_ID,
                 })
             return self.json({"sources": sources})
+        if self.path.startswith("/api/skills"):
+            return self.json({"skills": list_skills()})
         if self.path.startswith("/api/keys"):
             now = _now_ms()
             keys = [public_key(k, now) for k in load_api_keys()]
@@ -1405,9 +1626,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.authorized():
-            return self.deny()
+            self.deny()
+            return
         length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        is_skill_install = self.path.startswith("/api/skills/install")
+        if is_skill_install and length > MAX_SKILL_UPLOAD:
+            return self.json({"error": "файл слишком большой (максимум 20 МБ)"}, 413)
+        raw = self.rfile.read(length) if length else b""
+        if is_skill_install:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            filename = (query.get("name") or [""])[0] or self.headers.get("X-Filename") or "skill.skill"
+            try:
+                info = install_skill(raw, filename)
+            except Exception as e:
+                return self.json({"error": str(e)[:300]}, 400)
+            return self.json({"ok": True, "skill": info, "skills": list_skills()})
+        try:
+            body = json.loads(raw or b"{}") if raw else {}
+        except Exception:
+            body = {}
 
         # Свой OpenAI-совместимый API: можно подключить как обычный провайдер
         if self.path.startswith("/v1/chat/completions"):
@@ -1443,6 +1680,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": "ключ не найден"}, 404)
             save_api_keys(new)
             return self.json({"ok": True})
+
+        if self.path == "/api/skills/delete":
+            sid = (body.get("id") or "").strip()
+            if not delete_skill(sid):
+                return self.json({"error": "скилл не найден"}, 404)
+            return self.json({"ok": True, "skills": list_skills()})
 
         if self.path == "/api/config":
             global API_BASE, API_KEY, MODEL, MOCK, ACTIVE_ID

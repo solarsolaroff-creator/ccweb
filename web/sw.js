@@ -1,6 +1,6 @@
 // ccweb service worker: приложение ставится на экран и открывается без сети,
 // а запросы к агенту (/api) всегда идут в сеть.
-const CACHE = "ccweb-v2";
+const CACHE = "ccweb-v3";
 const SHELL = [
   "./",
   "./index.html",
