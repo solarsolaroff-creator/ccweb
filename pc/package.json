@@ -43,6 +43,14 @@
         "dmg"
       ],
       "icon": "icon.png"
-    }
-  }
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "solarsolaroff-creator",
+      "repo": "ccweb",
+      "releaseType": "release"
+    },
+    "generateUpdatesFilesForAllChannels": false
+  },
+  "repository": "https://github.com/solarsolaroff-creator/ccweb"
 }
