@@ -1,7 +1,7 @@
 {
   "name": "ccweb — агент для кода",
   "short_name": "ccweb",
-  "description": "Свой Claude Code в браузере: агент с инструментами, Material You, пиксельный питомец.",
+  "description": "ccweb: AI-агент для кода в браузере. Material You, инструменты, скиллы.",
   "id": "/",
   "start_url": "./?source=pwa",
   "scope": "./",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ccweb — свой Claude Code для веба.
+ccweb — AI-агент для кода в вебе.
 
 Один файл, только стандартная библиотека Python.
 Запуск:  python3 server.py

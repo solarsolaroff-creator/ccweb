@@ -3,10 +3,10 @@
 Свой агент для кода в браузере. Один файл на Python, интерфейс на чистом CSS —
 Material You, без сборки и без npm.
 
-🇷🇺 Свой Claude Code в браузере: агент с инструментами, Material You, пиксельный
+🇷🇺 ccweb — AI-агент для кода в браузере: инструменты, Material You, пиксельный
 питомец, стрим. Один Python-файл. Docker, Railway.
 
-🇺🇸 Your own Claude Code in the browser: tool-using agent, Material You, pixel
+🇺🇸 ccweb — AI coding agent in the browser: tools, Material You, pixel
 pet, streaming. One Python file. Docker, Railway.
 
 ## Деплой на Railway

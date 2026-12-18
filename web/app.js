@@ -15,7 +15,23 @@ let agentEl = null; // текущий блок ответа агента
 
 // ─────────── питомец ───────────
 
+function petEnabled() {
+  return localStorage.getItem("ccweb.pet") !== "off";
+}
+
+function applyPetSetting() {
+  const on = petEnabled();
+  pet.style.display = on ? "" : "none";
+  const cb = $("f-pet");
+  if (cb) cb.checked = on;
+  if (!on) {
+    petLabel.textContent = "";
+    petLabel.classList.remove("show");
+  }
+}
+
 function setPet(state, label = "", tool = "") {
+  if (!petEnabled()) return;
   petLabel.textContent = label;
   petLabel.classList.toggle("show", !!label);
   if (state === "think") Pet.play("thinking");
@@ -25,7 +41,7 @@ function setPet(state, label = "", tool = "") {
   else Pet.idle();
 }
 
-pet.onclick = () => Pet.flash("celebrate");
+pet.onclick = () => { if (petEnabled()) Pet.flash("celebrate"); };
 
 
 // ─────────── mini markdown ───────────
@@ -284,6 +300,8 @@ async function openSettings() {
   $("f-base").value = s.base || "";
   $("f-model").value = s.model || "";
   $("f-key").value = "";
+  const petCb = $("f-pet");
+  if (petCb) petCb.checked = petEnabled();
   $("f-hint").textContent = s.keyless
     ? `Бесплатно, без ключа: ${s.model}. Если вставить свой ключ — будет заметно быстрее.`
     : `Готово. Провайдер: ${s.provider}, модель: ${s.model}. Папка: ${s.workdir}`;
@@ -335,6 +353,9 @@ function closeSettings() {
 async function saveSettings() {
   const body = { base: $("f-base").value.trim(), model: $("f-model").value.trim() };
   if ($("f-key").value.trim()) body.key = $("f-key").value.trim();
+  const petCb = $("f-pet");
+  localStorage.setItem("ccweb.pet", petCb && petCb.checked ? "on" : "off");
+  applyPetSetting();
   await fetch("/api/config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -517,5 +538,5 @@ input.addEventListener("keydown", (e) => {
 });
 
 refreshSubtitle();
-
-Pet.idle();
+applyPetSetting();
+if (petEnabled()) Pet.idle();
